@@ -51,7 +51,7 @@ function block_inner(B₁::Block{T}, B₂::Block{T}) where {T}
     return M
 end
 
-function Base.push!(V::OrthonormalBasis{T}, b::Block{T}) where {T}
+function Base.push!(V::Basis{T}, b::Block{T}) where {T}
     for i in 1:length(b)
         push!(V, b[i])
     end
@@ -64,7 +64,7 @@ Base.iterate(b::Block) = iterate(b.vec)
 Base.iterate(b::Block, state) = iterate(b.vec, state)
 
 """
-    mutable struct BlockLanczosFactorization{T,S<:Number,SR<:Real} <: KrylovFactorization{T,S}
+    mutable struct BlockLanczosFactorization{T,S<:Number,SR<:Real,VB<:Basis{T}} <: KrylovFactorization{T,S}
 
 Structure to store a BlockLanczos factorization of a real symmetric or complex hermitian linear
 map `A` of the form
@@ -86,9 +86,9 @@ because it is implemented in its `eigsolve`.
 See also [`BlockLanczosIterator`](@ref) for an iterator that constructs a progressively expanding
 BlockLanczos factorizations of a given linear map and a starting block.
 """
-mutable struct BlockLanczosFactorization{T, S <: Number, SR <: Real} <: KrylovFactorization{T, S}
+mutable struct BlockLanczosFactorization{T, S <: Number, SR <: Real, VB <: Basis{T}} <: KrylovFactorization{T, S}
     k::Int
-    V::OrthonormalBasis{T}      # BlockLanczos Basis
+    V::VB                       # BlockLanczos Basis
     H::Matrix{S}                # block tridiagonal matrix, and S is the matrix element type
     R::Block{T}                 # residual block
     R_size::Int                 # size of the residual block
@@ -100,8 +100,8 @@ basis(fact::BlockLanczosFactorization) = fact.V
 residual(fact::BlockLanczosFactorization) = fact.R[1:(fact.R_size)]
 
 """
-    struct BlockLanczosIterator{F,T,S<:Real,O<:Orthogonalizer} <: KrylovIterator{F,T}
-    BlockLanczosIterator(f, x₀, maxdim, qr_tol, [orth::Orthogonalizer = KrylovDefaults.orth])
+    struct BlockLanczosIterator{F,T,O<:Orthogonalizer,S<:Real,B<:AbstractBasisSpec} <: KrylovIterator{F,T}
+    BlockLanczosIterator(f, x₀, maxdim, [orth::Orthogonalizer = KrylovDefaults.orth, qr_tol::Real = KrylovDefaults.tol[]]; basis::AbstractBasisSpec = KrylovDefaults.basis)
 
 Iterator that takes a linear map `f::F` (supposed to be real symmetric or complex hermitian)
 and an initial block `x₀::Block{T}` and generates an expanding `BlockLanczosFactorization` thereof. In
@@ -120,6 +120,8 @@ uses reorthogonalization steps in every iteration.
 Now our orthogonalizer is only ModifiedGramSchmidt2. So we don't need to provide "keepvecs" because we have to reverse all krylove vectors.
 Dimension of Krylov subspace in BlockLanczosIterator is usually much bigger than lanczos and its Default value is 100.
 `qr_tol` is the tolerance used in [`block_qr!`](@ref) to resolve the rank of a block of vectors.
+The optional keyword argument `basis` specifies the [`AbstractBasisSpec`](@ref) used to
+allocate the Krylov basis container.
 
 When iterating over an instance of `BlockLanczosIterator`, the values being generated are
 instances of [`BlockLanczosFactorization`](@ref). 
@@ -131,21 +133,28 @@ Here, [`initialize(::KrylovIterator)`](@ref) produces the first Krylov factoriza
 and [`expand!(iter::KrylovIterator, fact::KrylovFactorization)`](@ref) expands the
 factorization in place.
 """
-struct BlockLanczosIterator{F, T, O <: Orthogonalizer, S <: Real} <: KrylovIterator{F, T}
+struct BlockLanczosIterator{F, T, O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovIterator{F, T}
     operator::F
     x₀::Block{T}
     maxdim::Int
     orth::O
     qr_tol::S
-    function BlockLanczosIterator{F, T, O, S}(
-            operator::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S
-        ) where {F, T, O <: Orthogonalizer, S <: Real}
-        return new{F, T, O, S}(operator, x₀, maxdim, orth, qr_tol)
+    basis::B
+    function BlockLanczosIterator{F, T, O, S, B}(
+            operator::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S, basis::B
+        ) where {F, T, O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec}
+        return new{F, T, O, S, B}(operator, x₀, maxdim, orth, qr_tol, basis)
     end
 end
 function BlockLanczosIterator(
+        operator::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S, basis::B
+    ) where {F, T, O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec}
+    return BlockLanczosIterator{F, T, O, S, B}(operator, x₀, maxdim, orth, qr_tol, basis)
+end
+function BlockLanczosIterator(
         operator::F, x₀::Block{T}, maxdim::Int,
-        orth::O = KrylovDefaults.orth, qr_tol::Real = KrylovDefaults.tol[]
+        orth::O = KrylovDefaults.orth, qr_tol::Real = KrylovDefaults.tol[];
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     ) where {
         F, T,
         O <: Orthogonalizer,
@@ -153,7 +162,9 @@ function BlockLanczosIterator(
     norm(x₀) < qr_tol && @error "initial vector should not have norm zero"
     orth != ModifiedGramSchmidt2() &&
         @error "BlockLanczosIterator only supports ModifiedGramSchmidt2 orthogonalizer"
-    return BlockLanczosIterator{F, T, O, typeof(qr_tol)}(operator, x₀, maxdim, orth, qr_tol)
+    return BlockLanczosIterator{F, T, O, typeof(qr_tol), typeof(basis)}(
+        operator, x₀, maxdim, orth, qr_tol, basis
+    )
 end
 
 function initialize(
@@ -175,7 +186,8 @@ function initialize(
     # Orthogonalization of the initial block
     _, good_idx, _ = block_qr!(X₁, iter.qr_tol)
     X₁ = X₁[good_idx]
-    V = OrthonormalBasis(X₁.vec)
+    V = allocate_basis(iter.basis, first(X₁), maxdim)
+    push!(V, X₁)
     bs = length(X₁) # block size of the first block
 
     AX₁ = apply(A, X₁)
@@ -240,16 +252,16 @@ function expand!(
 end
 
 function block_lanczosrecurrence(
-        operator, V::OrthonormalBasis, B::AbstractMatrix, orth::ModifiedGramSchmidt2
+        operator, V::Basis, B::AbstractMatrix, orth::ModifiedGramSchmidt2
     )
     # Apply the operator and calculate the M. Get Xnext and Mnext.
     bs, bs_prev = size(B)
     k = length(V)
-    X = Block(V[(k - bs + 1):k])
+    X = Block([V[i] for i in (k - bs + 1):k])
     AX = apply(operator, X)
     M = block_inner(X, AX)
     # Calculate the new residual in AX.
-    Xprev = Block(V[(k - bs_prev - bs + 1):(k - bs)])
+    Xprev = Block([V[i] for i in (k - bs_prev - bs + 1):(k - bs)])
     @inbounds for j in 1:length(X)
         for i in 1:length(X)
             AX[j] = add!!(AX[j], X[i], -M[i, j])
@@ -263,7 +275,7 @@ function block_lanczosrecurrence(
 end
 
 """
-    block_reorthogonalize!(R::Block{T}, V::OrthonormalBasis{T}) where {T}
+    block_reorthogonalize!(R::Block{T}, V::Basis{T}) where {T}
 
 This function orthogonalizes the vectors in `R` with respect to the previously orthonormalized set `V` by using the modified Gram-Schmidt process.
 Specifically, it modifies each vector `R[i]` by projecting out its components along the directions spanned by `V`, i.e.,
@@ -274,7 +286,7 @@ Specifically, it modifies each vector `R[i]` by projecting out its components al
 
 Here,`⟨·,·⟩` denotes the inner product. The function assumes that `V` is already orthonormal.
 """
-function block_reorthogonalize!(R::Block{T}, V::OrthonormalBasis{T}) where {T}
+function block_reorthogonalize!(R::Block{T}, V::Basis{T}) where {T}
     for i in 1:length(R)
         for q in V
             R[i], _ = orthogonalize!!(R[i], q, ModifiedGramSchmidt())

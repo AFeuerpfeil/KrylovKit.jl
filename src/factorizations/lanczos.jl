@@ -1,5 +1,5 @@
 """
-    mutable struct LanczosFactorization{T,S<:Real} <: KrylovFactorization{T,S}
+    mutable struct LanczosFactorization{T,S<:Real,VB<:Basis{T}} <: KrylovFactorization{T,S}
 
 Structure to store a Lanczos factorization of a real symmetric or complex hermitian linear
 map `A` of the form
@@ -9,8 +9,9 @@ A * V = V * B + r * b'
 ```
 
 For a given Lanczos factorization `fact` of length `k = length(fact)`, the basis `V` is
-obtained via [`basis(fact)`](@ref basis) and is an instance of [`OrthonormalBasis{T}`](@ref
-Basis), with also `length(V) == k` and where `T` denotes the type of vector like objects
+obtained via [`basis(fact)`](@ref basis) and is an instance of [`Basis{T}`](@ref Basis)
+(by default [`OrthonormalBasis{T}`](@ref OrthonormalBasis)), with also `length(V) == k` and
+where `T` denotes the type of vector like objects
 used in the problem. The Rayleigh quotient `B` is obtained as
 [`rayleighquotient(fact)`](@ref) and is of type `SymTridiagonal{S<:Real}` with `size(B) ==
 (k,k)`. The residual `r` is obtained as [`residual(fact)`](@ref) and is of type `T`. One can
@@ -28,13 +29,17 @@ Lanczos factorizations of a given linear map and a starting vector. See
 [`ArnoldiFactorization`](@ref) and [`ArnoldiIterator`](@ref) for a Krylov factorization that
 works for general (non-symmetric) linear maps.
 """
-mutable struct LanczosFactorization{T, S <: Real} <: KrylovFactorization{T, S}
+mutable struct LanczosFactorization{T, S <: Real, VB <: Basis{T}} <: KrylovFactorization{T, S}
     k::Int # current Krylov dimension
-    V::OrthonormalBasis{T} # basis of length k
+    V::VB # basis of length k
     αs::Vector{S}
     βs::Vector{S}
     r::T
 end
+
+copy_factorization(state::LanczosFactorization) = LanczosFactorization(
+    state.k, copy_basis(state.V), copy(state.αs), copy(state.βs), deepcopy(state.r)
+)
 
 Base.length(F::LanczosFactorization) = F.k
 Base.sizehint!(F::LanczosFactorization, n) = begin
@@ -59,8 +64,8 @@ rayleighextension(F::LanczosFactorization) = SimpleBasisVector(F.k, F.k)
 
 # Lanczos iteration for constructing the orthonormal basis of a Krylov subspace.
 """
-    struct LanczosIterator{F,T,O<:Orthogonalizer} <: KrylovIterator{F,T}
-    LanczosIterator(f, v₀, [orth::Orthogonalizer = KrylovDefaults.orth, keepvecs::Bool = true])
+    struct LanczosIterator{F,T,O<:Orthogonalizer,B<:AbstractBasisSpec} <: KrylovIterator{F,T}
+    LanczosIterator(f, v₀, [orth::Orthogonalizer = KrylovDefaults.orth, keepvecs::Bool = true]; basis::AbstractBasisSpec = KrylovDefaults.basis, maxdim::Int = KrylovDefaults.krylovdim[])
 
 Iterator that takes a linear map `f::F` (supposed to be real symmetric or complex hermitian)
 and an initial vector `v₀::T` and generates an expanding `LanczosFactorization` thereof. In
@@ -126,30 +131,48 @@ factorization in place. See also [`initialize!(::KrylovIterator,
 information will be discarded) and [`shrink!(::KrylovFactorization, k)`](@ref) to shrink an
 existing factorization down to length `k`.
 """
-struct LanczosIterator{F, T, O <: Orthogonalizer} <: KrylovIterator{F, T}
+struct LanczosIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: KrylovIterator{F, T}
     operator::F
     x₀::T
     orth::O
     keepvecs::Bool
-    function LanczosIterator{F, T, O}(
+    basis::B
+    maxdim::Int
+    function LanczosIterator{F, T, O, B}(
             operator::F,
             x₀::T,
             orth::O,
-            keepvecs::Bool
-        ) where {F, T, O <: Orthogonalizer}
+            keepvecs::Bool,
+            basis::B,
+            maxdim::Int
+        ) where {F, T, O <: Orthogonalizer, B <: AbstractBasisSpec}
         if !keepvecs && isa(orth, Reorthogonalizer)
             error("Cannot use reorthogonalization without keeping all Krylov vectors")
         end
-        return new{F, T, O}(operator, x₀, orth, keepvecs)
+        return new{F, T, O, B}(operator, x₀, orth, keepvecs, basis, maxdim)
     end
 end
 function LanczosIterator(
         operator::F,
         x₀::T,
+        orth::O,
+        keepvecs::Bool,
+        basis::B,
+        maxdim::Int
+    ) where {F, T, O <: Orthogonalizer, B <: AbstractBasisSpec}
+    return LanczosIterator{F, T, O, B}(operator, x₀, orth, keepvecs, basis, maxdim)
+end
+function LanczosIterator(
+        operator::F,
+        x₀::T,
         orth::O = KrylovDefaults.orth,
-        keepvecs::Bool = true
+        keepvecs::Bool = true;
+        basis::AbstractBasisSpec = KrylovDefaults.basis,
+        maxdim::Int = KrylovDefaults.krylovdim[]
     ) where {F, T, O <: Orthogonalizer}
-    return LanczosIterator{F, T, O}(operator, x₀, orth, keepvecs)
+    return LanczosIterator{F, T, O, typeof(basis)}(
+        operator, x₀, orth, keepvecs, basis, maxdim
+    )
 end
 
 Base.IteratorSize(::Type{<:LanczosIterator}) = Base.SizeUnknown()
@@ -164,7 +187,7 @@ function Base.iterate(iter::LanczosIterator, state::LanczosFactorization)
     if nr < eps(typeof(nr))
         return nothing
     else
-        state = expand!(iter, deepcopy(state))
+        state = expand!(iter, copy_factorization(state))
         return state, state
     end
 end
@@ -212,7 +235,8 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
         end
     end
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, zero(β), β)
-    V = OrthonormalBasis([v])
+    V = allocate_basis(iter.basis, v, iter.keepvecs ? iter.maxdim : 2)
+    push!(V, v)
     αs = [real(α)]
     βs = [β]
     if verbosity > EACHITERATION_LEVEL
@@ -226,13 +250,11 @@ function initialize!(
     )
     x₀ = iter.x₀
     V = state.V
-    while length(V) > 1
-        pop!(V)
-    end
+    truncate!(V, 1)
     αs = empty!(state.αs)
     βs = empty!(state.βs)
 
-    V[1] = scale!!(V[1], x₀, 1 / norm(x₀))
+    setscaled!(V, 1, x₀, 1 / norm(x₀))
     w = apply(iter.operator, V[1])
     r, α = orthogonalize!!(w, V[1], iter.orth)
     β = norm(r)
@@ -254,7 +276,7 @@ function expand!(
     βold = normres(state)
     V = state.V
     r = state.r
-    V = push!(V, scale!!(r, 1 / βold))
+    pushscaled!!(V, r, 1 / βold)
     r, α, β = lanczosrecurrence(iter.operator, V, βold, iter.orth)
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, βold, β)
 
@@ -275,9 +297,7 @@ function shrink!(state::LanczosFactorization, k; verbosity::Int = KrylovDefaults
         error("we cannot shrink LanczosFactorization without keeping Lanczos vectors")
     length(state) <= k && return state
     V = state.V
-    while length(V) > k + 1
-        pop!(V)
-    end
+    truncate!(V, k + 1)
     r = pop!(V)
     resize!(state.αs, k)
     resize!(state.βs, k)
@@ -292,7 +312,7 @@ end
 
 # Exploit hermiticity to "simplify" orthonormalization process:
 # Lanczos three-term recurrence relation
-function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ClassicalGramSchmidt)
+function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt)
     v = V[end]
     w = apply(operator, v)
     α = inner(v, w)
@@ -301,7 +321,7 @@ function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ClassicalGra
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ModifiedGramSchmidt)
+function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt)
     v = V[end]
     w = apply(operator, v)
     w = add!!(w, V[end - 1], -β)
@@ -310,7 +330,7 @@ function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ModifiedGram
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ClassicalGramSchmidt2)
+function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt2)
     v = V[end]
     w = apply(operator, v)
     α = inner(v, w)
@@ -322,12 +342,14 @@ function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ClassicalGra
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ModifiedGramSchmidt2)
+function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt2)
     v = V[end]
     w = apply(operator, v)
     w = add!!(w, V[end - 1], -β)
     w, α = orthogonalize!!(w, v, ModifiedGramSchmidt())
 
+    # Overwriting `s` is intentional: only the final overlap with `q === V[end] === v`
+    # belongs in diagonal entry `α` (matching `α += s[end]` in CGS2).
     s = α
     for q in V
         w, s = orthogonalize!!(w, q, ModifiedGramSchmidt())
@@ -336,7 +358,7 @@ function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ModifiedGram
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ClassicalGramSchmidtIR)
+function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidtIR)
     v = V[end]
     w = apply(operator, v)
     α = inner(v, w)
@@ -354,7 +376,7 @@ function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ClassicalGra
     end
     return w, α, β
 end
-function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ModifiedGramSchmidtIR)
+function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidtIR)
     v = V[end]
     w = apply(operator, v)
     w = add!!(w, V[end - 1], -β)
@@ -365,6 +387,8 @@ function lanczosrecurrence(operator, V::OrthonormalBasis, β, orth::ModifiedGram
     nold = sqrt(abs2(β) + ab2)
     while eps(one(β)) < β < orth.η * nold
         nold = β
+        # Overwriting `s` is intentional: only the final overlap with `q === V[end] === v`
+        # belongs in diagonal entry `α` (matching `α += s[end]` in CGSIR).
         s = zero(α)
         for q in V
             w, s = orthogonalize!!(w, q, ModifiedGramSchmidt())
