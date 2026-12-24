@@ -230,7 +230,8 @@ function eigsolve(f, x₀, howmany::Int = 1, which::Selector = :LM; kwargs...)
             krylovdim = alg.krylovdim,
             maxiter = alg.maxiter,
             eager = alg.eager,
-            orth = alg.orth
+            orth = alg.orth,
+            basis = alg.basis
         )
     end
     return eigsolve(f, x₀, howmany, which, alg; alg_rrule = alg_rrule)
@@ -248,6 +249,7 @@ function eigselector(
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
         verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis,
         alg_rrule = nothing
     )
     if Tx <: Block
@@ -260,7 +262,8 @@ function eigselector(
             qr_tol = qr_tol,
             orth = orth,
             eager = eager,
-            verbosity = verbosity
+            verbosity = verbosity,
+            basis = basis
         )
     elseif (T <: Real && issymmetric) || ishermitian
         return Lanczos(;
@@ -269,7 +272,8 @@ function eigselector(
             tol = tol,
             orth = orth,
             eager = eager,
-            verbosity = verbosity
+            verbosity = verbosity,
+            basis = basis
         )
     else
         return Arnoldi(;
@@ -278,7 +282,8 @@ function eigselector(
             tol = tol,
             orth = orth,
             eager = eager,
-            verbosity = verbosity
+            verbosity = verbosity,
+            basis = basis
         )
     end
 end
@@ -294,6 +299,7 @@ function eigselector(
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
         verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis,
         alg_rrule = nothing
     )
     if Tx <: Block
@@ -306,7 +312,8 @@ function eigselector(
             qr_tol = qr_tol,
             orth = orth,
             eager = eager,
-            verbosity = verbosity
+            verbosity = verbosity,
+            basis = basis
         )
     elseif (T <: Real && issymmetric) || ishermitian
         return Lanczos(;
@@ -315,7 +322,8 @@ function eigselector(
             tol = tol,
             orth = orth,
             eager = eager,
-            verbosity = verbosity
+            verbosity = verbosity,
+            basis = basis
         )
     else
         return Arnoldi(;
@@ -324,7 +332,8 @@ function eigselector(
             tol = tol,
             orth = orth,
             eager = eager,
-            verbosity = verbosity
+            verbosity = verbosity,
+            basis = basis
         )
     end
 end
