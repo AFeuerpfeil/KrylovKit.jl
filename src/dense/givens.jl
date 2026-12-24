@@ -9,15 +9,10 @@ using LinearAlgebra: Givens
 #     s::T
 # end
 
-function LinearAlgebra.rmul!(b::OrthonormalBasis{T}, G::Givens) where {T}
-    if T <: Array
-        return _rmul_linear!(b, G)
-    else
-        return _rmul!(b, G)
-    end
-end
+LinearAlgebra.rmul!(b::Basis, G::Givens) = _rmul!(b, G)
+LinearAlgebra.rmul!(b::OrthonormalBasis{<:Array}, G::Givens) = _rmul_linear!(b, G)
 
-@fastmath function _rmul_linear!(b::OrthonormalBasis{<:AbstractArray}, G::Givens)
+@fastmath function _rmul_linear!(b::OrthonormalBasis{<:Array}, G::Givens)
     q1, q2 = b[G.i1], b[G.i2]
     c = G.c
     s = G.s
@@ -27,7 +22,7 @@ end
     return b
 end
 
-function _rmul!(b::OrthonormalBasis, G::Givens)
+function _rmul!(b::Basis, G::Givens)
     q1, q2 = b[G.i1], b[G.i2]
     q1′ = add(q1, q2, -conj(G.s), G.c)
     q2′ = add!!(q2, q1, G.s, G.c)
