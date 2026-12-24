@@ -89,7 +89,8 @@ abstract type KrylovAlgorithm end
             tol=KrylovDefaults.tol[],
             orth=KrylovDefaults.orth,
             eager=false,
-            verbosity=KrylovDefaults.verbosity[])
+            verbosity=KrylovDefaults.verbosity[],
+            basis=KrylovDefaults.basis)
 
 Represents the Lanczos algorithm for building the Krylov subspace; assumes the linear
 operator is real symmetric or complex Hermitian. Can be used in `eigsolve` and
@@ -100,20 +101,29 @@ will be used to orthogonalize the different Krylov vectors. Eager mode, as selec
 `eager=true`, means that the algorithm that uses this Lanczos process (e.g. `eigsolve`)
 can try to finish its computation before the total Krylov subspace of dimension `krylovdim`
 is constructed. The default verbosity level `verbosity` amounts to printing warnings upon
-lack of convergence.
+lack of convergence. The basis specification `basis` determines how the Krylov basis is
+allocated and stored.
 
 
 Use `Arnoldi` for non-symmetric or non-Hermitian linear operators.
 
 See also: [Factorization types](@ref), [`eigsolve`](@ref), [`exponentiate`](@ref), [`Arnoldi`](@ref), [`Orthogonalizer`](@ref)
 """
-struct Lanczos{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
+struct Lanczos{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovAlgorithm
     orth::O
     krylovdim::Int
     maxiter::Int
     tol::S
     eager::Bool
     verbosity::Int
+    basis::B
+end
+function Lanczos(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return Lanczos(orth, krylovdim, maxiter, tol, eager, verbosity, KrylovDefaults.basis)
+end
+function Lanczos{O, S}(orth, krylovdim, maxiter, tol, eager, verbosity) where {O, S}
+    b = KrylovDefaults.basis
+    return Lanczos{O, S, typeof(b)}(orth, krylovdim, maxiter, tol, eager, verbosity, b)
 end
 function Lanczos(;
         krylovdim::Int = KrylovDefaults.krylovdim[],
@@ -121,9 +131,10 @@ function Lanczos(;
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return Lanczos(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return Lanczos(orth, krylovdim, maxiter, tol, eager, verbosity, basis)
 end
 
 """
@@ -133,11 +144,12 @@ end
             orth=KrylovDefaults.orth,
             eager=false,
             verbosity=KrylovDefaults.verbosity[],
-            qr_tol::Real=KrylovDefaults.tol[])
+            qr_tol::Real=KrylovDefaults.tol[],
+            basis=KrylovDefaults.basis)
 
 The block version of [`Lanczos`](@ref) is suited for solving eigenvalue problems with repeated extremal eigenvalues.
 Its implementation is mainly based on *Golub, G. H., & Van Loan, C. F. (2013). Matrix Computations* (4th ed., pp. 566–569).
-Arguments `krylovdim`, `maxiter`, `tol`, `orth`, `eager` and `verbosity` are the same as `Lanczos`.
+Arguments `krylovdim`, `maxiter`, `tol`, `orth`, `eager`, `verbosity`, and `basis` are the same as `Lanczos`.
 `qr_tol` is the error tolerance for `block_qr!` - a subroutine used to orthorgonalize the vectors in the same block.
 The initial size of the block is determined by the number of vectors that a user provides in the starting block;
 the size of the block can shrink during iterations.
@@ -149,7 +161,7 @@ Use `Arnoldi` for non-symmetric or non-Hermitian linear operators.
 
 See also: [Factorization types](@ref), [`eigsolve`](@ref), [`Arnoldi`](@ref), [`Orthogonalizer`](@ref)
 """
-struct BlockLanczos{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
+struct BlockLanczos{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovAlgorithm
     orth::O
     krylovdim::Int
     maxiter::Int
@@ -157,6 +169,20 @@ struct BlockLanczos{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
     qr_tol::S
     eager::Bool
     verbosity::Int
+    basis::B
+end
+function BlockLanczos(orth, krylovdim, maxiter, tol, qr_tol, eager, verbosity)
+    return BlockLanczos(
+        orth, krylovdim, maxiter, tol, qr_tol, eager, verbosity, KrylovDefaults.basis
+    )
+end
+function BlockLanczos{O, S}(
+        orth, krylovdim, maxiter, tol, qr_tol, eager, verbosity
+    ) where {O, S}
+    b = KrylovDefaults.basis
+    return BlockLanczos{O, S, typeof(b)}(
+        orth, krylovdim, maxiter, tol, qr_tol, eager, verbosity, b
+    )
 end
 function BlockLanczos(;
         krylovdim::Int = KrylovDefaults.blockkrylovdim[],
@@ -165,9 +191,12 @@ function BlockLanczos(;
         qr_tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return BlockLanczos(orth, krylovdim, maxiter, promote(tol, qr_tol)..., eager, verbosity)
+    return BlockLanczos(
+        orth, krylovdim, maxiter, promote(tol, qr_tol)..., eager, verbosity, basis
+    )
 end
 
 """
@@ -176,7 +205,8 @@ end
         tol=KrylovDefaults.tol[],
         orth=KrylovDefaults.orth,
         eager=false,
-        verbosity=KrylovDefaults.verbosity[])
+        verbosity=KrylovDefaults.verbosity[],
+        basis=KrylovDefaults.basis)
 
 Represents the Golub-Kahan-Lanczos bidiagonalization algorithm for sequentially building a
 Krylov-like factorization of a general matrix or linear operator with a bidiagonal reduced
@@ -184,18 +214,27 @@ matrix. Can be used in `svdsolve`. The corresponding algorithm builds a Krylov s
 size at most `krylovdim`, which will be repeated at most `maxiter` times and will stop when
 the norm of the residual of the Arnoldi factorization is smaller than `tol`. The
 orthogonalizer `orth` will be used to orthogonalize the different Krylov vectors. The default
-verbosity level `verbosity` amounts to printing warnings upon lack of convergence.
+verbosity level `verbosity` amounts to printing warnings upon lack of convergence. The basis
+specification `basis` determines how the Krylov bases are allocated and stored.
 
 
 See also: [`svdsolve`](@ref), [`Orthogonalizer`](@ref)
 """
-struct GKL{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
+struct GKL{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovAlgorithm
     orth::O
     krylovdim::Int
     maxiter::Int
     tol::S
     eager::Bool
     verbosity::Int
+    basis::B
+end
+function GKL(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return GKL(orth, krylovdim, maxiter, tol, eager, verbosity, KrylovDefaults.basis)
+end
+function GKL{O, S}(orth, krylovdim, maxiter, tol, eager, verbosity) where {O, S}
+    b = KrylovDefaults.basis
+    return GKL{O, S, typeof(b)}(orth, krylovdim, maxiter, tol, eager, verbosity, b)
 end
 function GKL(;
         krylovdim::Int = KrylovDefaults.krylovdim[],
@@ -203,9 +242,10 @@ function GKL(;
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return GKL(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return GKL(orth, krylovdim, maxiter, tol, eager, verbosity, basis)
 end
 
 """
@@ -214,7 +254,8 @@ end
             tol=KrylovDefaults.tol[],
             orth=KrylovDefaults.orth,
             eager=false,
-            verbosity=KrylovDefaults.verbosity[])
+            verbosity=KrylovDefaults.verbosity[],
+            basis=KrylovDefaults.basis)
 
 Represents the Arnoldi algorithm for building the Krylov subspace for a general matrix or
 linear operator. Can be used in `eigsolve` and `exponentiate`. The corresponding algorithms
@@ -224,7 +265,8 @@ smaller than `tol`. The orthogonalizer `orth` will be used to orthogonalize the 
 Krylov vectors. Eager mode, as selected by `eager=true`, means that the algorithm that
 uses this Arnoldi process (e.g. `eigsolve`) can try to finish its computation before the
 total Krylov subspace of dimension `krylovdim` is constructed. The default verbosity level
-`verbosity` amounts to printing warnings upon lack of convergence.
+`verbosity` amounts to printing warnings upon lack of convergence. The basis specification
+`basis` determines how the Krylov basis is allocated and stored.
 
 
 Use `Lanczos` for real symmetric or complex Hermitian linear operators.
@@ -232,13 +274,21 @@ Use `Lanczos` for real symmetric or complex Hermitian linear operators.
 See also: [`eigsolve`](@ref), [`exponentiate`](@ref), [`Lanczos`](@ref),
 [`Orthogonalizer`](@ref)
 """
-struct Arnoldi{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
+struct Arnoldi{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovAlgorithm
     orth::O
     krylovdim::Int
     maxiter::Int
     tol::S
     eager::Bool
     verbosity::Int
+    basis::B
+end
+function Arnoldi(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return Arnoldi(orth, krylovdim, maxiter, tol, eager, verbosity, KrylovDefaults.basis)
+end
+function Arnoldi{O, S}(orth, krylovdim, maxiter, tol, eager, verbosity) where {O, S}
+    b = KrylovDefaults.basis
+    return Arnoldi{O, S, typeof(b)}(orth, krylovdim, maxiter, tol, eager, verbosity, b)
 end
 function Arnoldi(;
         krylovdim::Int = KrylovDefaults.krylovdim[],
@@ -246,9 +296,10 @@ function Arnoldi(;
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return Arnoldi(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return Arnoldi(orth, krylovdim, maxiter, tol, eager, verbosity, basis)
 end
 
 """
@@ -257,7 +308,8 @@ end
               tol=KrylovDefaults.tol[],
               orth=KrylovDefaults.orth,
               eager=false,
-              verbosity=KrylovDefaults.verbosity[])
+              verbosity=KrylovDefaults.verbosity[],
+              basis=KrylovDefaults.basis)
 
 Represents the BiArnoldi algorithm for building the Krylov subspace for a general matrix or
 linear operator. Can be used in `bieigsolve`. The corresponding algorithm will build a Krylov subspace of size at most `krylovdim`, which will be repeated at most `maxiter` times and
@@ -266,18 +318,27 @@ The orthogonalizer `orth` will be used to orthogonalize the different Krylov vec
 Eager mode, as selected by `eager=true`, means that the algorithm that uses this BiArnoldi
 process (i.e. `bieigsolve`) can try to finish its computation before the total Krylov
 subspace of dimension `krylovdim` is constructed. The default verbosity level
-`verbosity` amounts to printing warnings upon lack of convergence.
+`verbosity` amounts to printing warnings upon lack of convergence. The basis specification
+`basis` determines how the Krylov bases are allocated and stored.
 
 
 See also: [`bieigsolve`](@ref), [`Orthogonalizer`](@ref)
 """
-struct BiArnoldi{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
+struct BiArnoldi{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovAlgorithm
     orth::O
     krylovdim::Int
     maxiter::Int
     tol::S
     eager::Bool
     verbosity::Int
+    basis::B
+end
+function BiArnoldi(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return BiArnoldi(orth, krylovdim, maxiter, tol, eager, verbosity, KrylovDefaults.basis)
+end
+function BiArnoldi{O, S}(orth, krylovdim, maxiter, tol, eager, verbosity) where {O, S}
+    b = KrylovDefaults.basis
+    return BiArnoldi{O, S, typeof(b)}(orth, krylovdim, maxiter, tol, eager, verbosity, b)
 end
 function BiArnoldi(;
         krylovdim::Int = KrylovDefaults.krylovdim[],
@@ -285,9 +346,10 @@ function BiArnoldi(;
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
         eager::Bool = false,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return BiArnoldi(orth, krylovdim, maxiter, tol, eager, verbosity)
+    return BiArnoldi(orth, krylovdim, maxiter, tol, eager, verbosity, basis)
 end
 
 """
@@ -296,7 +358,8 @@ end
             tol=KrylovDefaults.tol[],
             orth=KrylovDefaults.orth,
             eager=false,
-            verbosity=KrylovDefaults.verbosity[])
+            verbosity=KrylovDefaults.verbosity[],
+            basis=KrylovDefaults.basis)
 
 Represents the Golub-Ye algorithm for solving hermitian (symmetric) generalized eigenvalue
 problems `A x = λ B x` with positive definite `B`, without the need for inverting `B`.
@@ -305,23 +368,33 @@ Builds a Krylov subspace of size `krylovdim` starting from an estimate `x` by ac
 algorithm. This process is repeated at most `maxiter` times. In every iteration `k>1`, the
 subspace will also be expanded to size `krylovdim+1` by adding ``x_k - x_{k-1}``, which is
 known as the LOPCG correction and was suggested by Money and Ye. With `krylovdim=2`, this
-algorithm becomes equivalent to `LOPCG`.
+algorithm becomes equivalent to `LOPCG`. The basis specification `basis` determines how the
+Krylov basis is allocated and stored.
 """
-struct GolubYe{O <: Orthogonalizer, S <: Real} <: KrylovAlgorithm
+struct GolubYe{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovAlgorithm
     orth::O
     krylovdim::Int
     maxiter::Int
     tol::S
     verbosity::Int
+    basis::B
+end
+function GolubYe(orth, krylovdim, maxiter, tol, verbosity)
+    return GolubYe(orth, krylovdim, maxiter, tol, verbosity, KrylovDefaults.basis)
+end
+function GolubYe{O, S}(orth, krylovdim, maxiter, tol, verbosity) where {O, S}
+    b = KrylovDefaults.basis
+    return GolubYe{O, S, typeof(b)}(orth, krylovdim, maxiter, tol, verbosity, b)
 end
 function GolubYe(;
         krylovdim::Int = KrylovDefaults.krylovdim[],
         maxiter::Int = KrylovDefaults.maxiter[],
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return GolubYe(orth, krylovdim, maxiter, tol, verbosity)
+    return GolubYe(orth, krylovdim, maxiter, tol, verbosity, basis)
 end
 
 # Solving linear systems specifically
@@ -360,14 +433,16 @@ end
             tol=KrylovDefaults.tol[], 
             orth::Orthogonalizer=KrylovDefaults.orth,
             verbosity=KrylovDefaults.verbosity[],
-            deflationdim::Integer=0)
+            deflationdim::Integer=0,
+            basis=KrylovDefaults.basis)
 
 Construct an instance of the GMRES algorithm with specified parameters, which can be passed
 to `linsolve` in order to iteratively solve a linear system. The `GMRES` method will search
 for the optimal `x` in a Krylov subspace of maximal size `krylovdim`, and repeat this
 process for at most `maxiter` times, or stop when `norm(A*x - b) < tol`. In building the
 Krylov subspace, `GMRES` will use the orthogonalizer `orth`. The default verbosity level
-`verbosity` amounts to printing warnings upon lack of convergence.
+`verbosity` amounts to printing warnings upon lack of convergence. The basis specification
+`basis` determines how the Krylov basis is allocated and stored.
 
 
 Note that in the traditional nomenclature of `GMRES`, the parameter `krylovdim` is referred
@@ -391,18 +466,29 @@ the scalar type of the problem to be a `BlasFloat`. A typical choice is
 See also: [`linsolve`](@ref), [`BiCG`](@ref), [`BiCGStab`](@ref), [`CG`](@ref), [`LSMR`](@ref),
 [`MINRES`](@ref)
 """
-struct GMRES{O <: Orthogonalizer, S <: Real} <: LinearSolver
+struct GMRES{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: LinearSolver
     orth::O
     maxiter::Int
     krylovdim::Int
     tol::S
     verbosity::Int
     deflationdim::Int
+    basis::B
 end
-# positional constructors without `deflationdim`, for backward compatibility
-GMRES(orth, maxiter, krylovdim, tol, verbosity) = GMRES(orth, maxiter, krylovdim, tol, verbosity, 0)
+# positional constructors without `deflationdim` and/or `basis`, for backward compatibility
+function GMRES(orth, maxiter, krylovdim, tol, verbosity)
+    return GMRES(orth, maxiter, krylovdim, tol, verbosity, 0, KrylovDefaults.basis)
+end
+function GMRES(orth, maxiter, krylovdim, tol, verbosity, deflationdim)
+    return GMRES(orth, maxiter, krylovdim, tol, verbosity, deflationdim, KrylovDefaults.basis)
+end
 function GMRES{O, S}(orth, maxiter, krylovdim, tol, verbosity) where {O, S}
-    return GMRES{O, S}(orth, maxiter, krylovdim, tol, verbosity, 0)
+    b = KrylovDefaults.basis
+    return GMRES{O, S, typeof(b)}(orth, maxiter, krylovdim, tol, verbosity, 0, b)
+end
+function GMRES{O, S}(orth, maxiter, krylovdim, tol, verbosity, deflationdim) where {O, S}
+    b = KrylovDefaults.basis
+    return GMRES{O, S, typeof(b)}(orth, maxiter, krylovdim, tol, verbosity, deflationdim, b)
 end
 function GMRES(;
         krylovdim::Integer = KrylovDefaults.krylovdim[],
@@ -410,11 +496,12 @@ function GMRES(;
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
         verbosity::Int = KrylovDefaults.verbosity[],
-        deflationdim::Integer = 0
+        deflationdim::Integer = 0,
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
     0 <= deflationdim < krylovdim ||
         throw(ArgumentError("`deflationdim` should satisfy `0 <= deflationdim < krylovdim`"))
-    return GMRES(orth, maxiter, krylovdim, tol, verbosity, deflationdim)
+    return GMRES(orth, maxiter, krylovdim, tol, verbosity, deflationdim, basis)
 end
 
 # TODO
@@ -505,11 +592,12 @@ end
 # Solving least squares problems
 abstract type LeastSquaresSolver <: KrylovAlgorithm end
 """
-    LSMR(; krylovdim=1,
+    LSMR(; krylovdim=KrylovDefaults.krylovdim[],
             maxiter=KrylovDefaults.maxiter[],
             tol=KrylovDefaults.tol[], 
             orth::Orthogonalizer=ModifiedGramSchmidt(),
-            verbosity=KrylovDefaults.verbosity[])
+            verbosity=KrylovDefaults.verbosity[],
+            basis=KrylovDefaults.basis)
 
 Represents the LSMR algorithm, which minimizes ``\\|Ax - b\\|^2 + \\|λx\\|^2`` in the Euclidean norm.
 If multiple solutions exists the minimum norm solution is returned.
@@ -523,24 +611,34 @@ The `LSMR` method will search for the optimal ``x`` in a Krylov subspace of maxi
 does in this case not indicate that a subspace of that size will be built, but represents the
 number of most recent vectors that will be kept to which the next vector will be reorthogonalized.
 The default verbosity level `verbosity` amounts to printing warnings upon lack of convergence.
+The basis specification `basis` determines how the Krylov basis is allocated and stored.
 
 See also: [`lssolve`](@ref)
 """
-struct LSMR{O <: Orthogonalizer, S <: Real} <: LeastSquaresSolver
+struct LSMR{O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: LeastSquaresSolver
     orth::O
     maxiter::Int
     krylovdim::Int
     tol::S
     verbosity::Int
+    basis::B
+end
+function LSMR(orth, maxiter, krylovdim, tol, verbosity)
+    return LSMR(orth, maxiter, krylovdim, tol, verbosity, KrylovDefaults.basis)
+end
+function LSMR{O, S}(orth, maxiter, krylovdim, tol, verbosity) where {O, S}
+    b = KrylovDefaults.basis
+    return LSMR{O, S, typeof(b)}(orth, maxiter, krylovdim, tol, verbosity, b)
 end
 function LSMR(;
         krylovdim::Integer = KrylovDefaults.krylovdim[],
         maxiter::Integer = KrylovDefaults.maxiter[],
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = ModifiedGramSchmidt(),
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
-    return LSMR(orth, maxiter, krylovdim, tol, verbosity)
+    return LSMR(orth, maxiter, krylovdim, tol, verbosity, basis)
 end
 
 # Solving eigenvalue systems specifically
@@ -552,6 +650,7 @@ struct JacobiDavidson <: EigenSolver end
 """
     module KrylovDefaults
         const orth = KrylovKit.ModifiedGramSchmidt2()
+        const basis = KrylovKit.OrthonormalBasisSpec()
         const krylovdim = Ref(30)
         const maxiter = Ref(100)
         const blockkrylovdim = Ref(100)
@@ -563,6 +662,8 @@ A module listing the default values for the typical parameters in Krylov based a
 
   - `orth = ModifiedGramSchmidt2()`: the orthogonalization routine used to orthogonalize
     the Krylov basis in the `Lanczos` or `Arnoldi` iteration
+  - `basis = OrthonormalBasisSpec()`: the default basis specification used to allocate
+    the Krylov basis container
   - `krylovdim = 30`: the maximal dimension of the Krylov subspace that will be constructed
   - `maxiter = 100`: the maximal number of outer iterations, i.e. the maximum number of
     times the Krylov subspace may be rebuilt
@@ -579,6 +680,7 @@ A module listing the default values for the typical parameters in Krylov based a
 module KrylovDefaults
     using ..KrylovKit
     const orth = KrylovKit.ModifiedGramSchmidt2() # conservative choice
+    const basis = KrylovKit.OrthonormalBasisSpec() # non-Ref for type stability
     const krylovdim = Ref(30)
     const maxiter = Ref(100)
     const blockkrylovdim = Ref(100)

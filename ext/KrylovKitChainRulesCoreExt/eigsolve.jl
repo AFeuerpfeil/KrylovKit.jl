@@ -12,7 +12,8 @@ function ChainRulesCore.rrule(
             maxiter = alg_primal.maxiter,
             eager = alg_primal.eager,
             orth = alg_primal.orth,
-            verbosity = alg_primal.verbosity
+            verbosity = alg_primal.verbosity,
+            basis = alg_primal.basis
         )
     )
     (vals, vecs, info) = eigsolve(f, x₀, howmany, which, alg_primal)
