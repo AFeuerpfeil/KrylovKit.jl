@@ -30,6 +30,12 @@ end
 
 testsuite = find_tests(@__DIR__)
 delete!(testsuite, "testsetup")
+# Exclude GPU tests (separate project environment test/gpu/Project.toml)
+for k in collect(keys(testsuite))
+    if startswith(k, "gpu")
+        delete!(testsuite, k)
+    end
+end
 
 ptr_env = Pair{String, String}[]
 if haskey(ENV, "KRYLOVKIT_EXPECT_4THREADS")

@@ -1,7 +1,7 @@
 # Tests for algorithm structs, backward-compatible & full-arity constructors,
 # selector forwarding, iterator constructors, and alg_rrule propagation.
 
-using KrylovKit: AbstractBasisSpec, OrthonormalBasisSpec, allocate_basis
+using KrylovKit: AbstractBasisSpec, OrthonormalBasisSpec, StridedBasisSpec, allocate_basis
 using Zygote
 
 struct DummyCtorBasisSpec <: AbstractBasisSpec
@@ -12,9 +12,11 @@ KrylovKit.allocate_basis(::DummyCtorBasisSpec, v::T, maxdim::Int) where {T} =
 
 @testset "Basis spec hierarchy & KrylovDefaults" begin
     @test OrthonormalBasisSpec <: AbstractBasisSpec
+    @test StridedBasisSpec <: AbstractBasisSpec
     @test KrylovDefaults.basis === OrthonormalBasisSpec()
     @test isconcretetype(typeof(KrylovDefaults.basis))
     @test @inferred(OrthonormalBasisSpec()) === OrthonormalBasisSpec()
+    @test @inferred(StridedBasisSpec()) === StridedBasisSpec()
 end
 
 @testset "All 8 algorithm structs & backward-compat constructors" begin
@@ -213,9 +215,9 @@ end
 end
 
 @testset "alg_rrule propagation & AD Tuple fallback (all 6 sites)" begin
-    # Verify Zygote reverse-mode succeeds with a custom basis spec (where augmented
-    # Tuple vectors inside pullbacks fall back cleanly to OrthonormalBasis).
-    spec = DummyCtorBasisSpec(1)
+    # Verify Zygote reverse-mode succeeds with StridedBasisSpec (where augmented
+    # Tuple vectors inside pullbacks must fall back cleanly to OrthonormalBasis).
+    spec = StridedBasisSpec()
     m = 10
     A_sym = randn(m, m); A_sym = (A_sym + A_sym') / 2
     A_ns = randn(m, m)

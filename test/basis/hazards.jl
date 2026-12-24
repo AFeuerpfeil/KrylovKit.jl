@@ -1,7 +1,7 @@
 # Targeted regression tests for copy-in, threading, capacity, and LSMR fixes.
 
 using KrylovKit:
-    Basis, OrthonormalBasis, OrthonormalBasisSpec,
+    Basis, OrthonormalBasis, OrthonormalBasisSpec, StridedBasisSpec,
     AbstractBasisSpec, allocate_basis, is_threadsafe_basis,
     project!!, unproject!!, rank1update!, basistransform!,
     copy_basis, copy_factorization
@@ -155,7 +155,7 @@ end
     x1 = randn(m)
     xr = randn(m + 2)
 
-    for spec in (OrthonormalBasisSpec(),)
+    for spec in (OrthonormalBasisSpec(), StridedBasisSpec())
         fl = initialize(LanczosIterator(A_sym, x0; basis = spec, maxdim = 10); verbosity = SILENT_LEVEL)
         flc = copy_factorization(fl)
         @test length(flc) == length(fl)
@@ -217,7 +217,7 @@ end
     b = zeros(Float64, m)
     b[1] = 1.0
     b[2] = 1.0e-15 # forces early β <= tol or α <= tol
-    for spec in (OrthonormalBasisSpec(),)
+    for spec in (OrthonormalBasisSpec(), StridedBasisSpec())
         x, info = @test_nowarn lssolve(
             A, b,
             LSMR(; krylovdim = 5, maxiter = 10, tol = 1.0e-12, verbosity = SILENT_LEVEL, basis = spec),
@@ -229,7 +229,7 @@ end
     # Second case: exact rank-deficient with damped λ and small tol triggering β <= tol
     A2 = Diagonal([1.0, 2.0, 0.0, 0.0, 0.0, 0.0])
     b2 = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
-    for spec in (OrthonormalBasisSpec(),)
+    for spec in (OrthonormalBasisSpec(), StridedBasisSpec())
         x2, info2 = @test_nowarn lssolve(
             A2, b2,
             LSMR(; krylovdim = 4, maxiter = 12, tol = 1.0e-14, verbosity = SILENT_LEVEL, basis = spec),
