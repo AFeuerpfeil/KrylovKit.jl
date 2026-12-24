@@ -677,18 +677,18 @@ Rationale:
 2. **Length invariant (B-2)**: `basistransform!` MUST keep `b.k == m` unchanged. In GMRES-DR (`src/linsolve/gmres.jl:240-246`), `U` is `(m + 1) × (k + 1)` with `length(b) == m + 1` (after pushing `residual(fact)/h`), so columns `1:(k + 1)` hold the transformed vectors and `shrink!(fact, k)` immediately trims back to `k`. In Lanczos/Arnoldi/BiArnoldi/GKL, `U` is `m × keep` with `length(b) == m`, and callers write `b[keep + 1] = ...` **before** calling `shrink!(fact, keep)`.
 3. A future pointer-swap optimization may only be considered if `b.data` is strictly `Memory`-backed (`VERSION >= v"1.11"`) AND `b.k` stays `m` AND any columns `n+1:m` still needed by the caller are preserved — this is **out of scope** for S5.
 
-### 5.8 Benchmark-Gated Decisions (Pending Wave 1b `bench-strided-basis`)
+### 5.8 Benchmark-Gated Decisions (Resolved via `benchmark/basis/RESULTS.md`)
 
-The following parameters are **placeholders pending benchmark results** from the parallel `bench-strided-basis` shard (CPU on `cloudtop-2`, GPU on `gpu-cloudtop`):
+Resolved from the CPU (`afeuerpfeil-2`, `-t 1` and `-t 12`) and GPU (`afeuerpfeil-gpu-1`, NVIDIA A100-SXM4-40GB) benchmarks in [`benchmark/basis/RESULTS.md`](../../../benchmark/basis/RESULTS.md) (branch `swarm-wt-fb5bf8-01-bench-strided-basis` @ `3335e11`):
 
-| Decision | Status | Placeholder / Question |
+| Decision | Status | Resolution & Evidence |
 | :--- | :--- | :--- |
-| Make `StridedBasisSpec()` the default for `DenseVector`? | **PENDING BENCHMARK** | Keep `OrthonormalBasisSpec()` default (bit-identical) until measured speedup & precision trade-off are reviewed. |
-| Minimum `n` / `k` threshold to prefer `StridedBasis` over `OrthonormalBasis` | **PENDING BENCHMARK** | E.g., `n >= TBD` and/or `k >= TBD` (below threshold, `OrthonormalBasis` or serial loop may have lower BLAS dispatch overhead). |
-| Eager vs lazy `buf` allocation for `basistransform!` | **PENDING BENCHMARK** | Lazy avoids 2× RAM for non-restarting `LanczosIterator`/`LSMR`. |
-| `StridedBasis` CPU `gemv` vs OpenBLAS thread count (`BLAS.set_num_threads`) | **PENDING BENCHMARK** | Watch oversubscription when `KrylovKit.get_num_threads() > 1` or inside `@threads` callers. |
-| GPU `CuMatrix` `StridedBasis` speedup, `view(CuMatrix,:,j)` TensorKit runtime check, & `Float32` vs `ComplexF32` CGS2 stability | **PENDING BENCHMARK** | Compare against `OrthonormalBasis{CuVector}` and `Float64`-accumulated `GPUKrylovVec`. |
-| `TensorMap` SU(2) `StridedBasis` speedup (vs `OrthonormalBasis{TensorMap}`) | **PENDING BENCHMARK** | Feasibility confirmed for `EuclideanInnerProduct()` `TensorMap`s (`Trivial`/`U1`/`Zn`/`FermionParity` unweighted, `SU2` per-block `dim(c)` weights); `BlockTensorMap` & friends remain on `OrthonormalBasis`. |
+| Make `StridedBasisSpec()` the default for `DenseVector`? | **RESOLVED — NO (D-U2)** | Default stays **`OrthonormalBasisSpec()`** (preserves exact bit-identity and existing downstream behavior). |
+| Recommended `StridedBasisSpec()` orthogonalizer | **RESOLVED** | Recommend **`StridedBasisSpec()` with `orth = ClassicalGramSchmidt2()`**. `MGS2` on strided storage gains only `~1x` (`1.05x` CPU t12, `1.07x` CPU t1, `1.02x` GPU median) and is **`0.52x` for `TM_SU2` on CPU t12**, whereas `CGS2` achieves `1.86x` CPU t12, `1.53x` CPU t1, and `17.60x` GPU median (`24.91x` with device `h`). |
+| GPU `CuMatrix` `StridedBasis` speedup & `Float32` stability | **RESOLVED — F32 OPT-IN** | GPU gains **`5–86x`** on `project!`, `CGS2`, and `basistransform!` (`project!` `9.4–86.2x`, `CGS2` `6.7–52.5x`, `basistransform!` `35.5–43.7x`; `view(CuMatrix, :, j)` works with `TensorKitCUDAExt` at `0.0` rel. error). Plain FP32 cuBLAS `CGS2` drifts in orthogonality to **`~1.4e-4` (`Float32`) / `~3.8e-4` (`ComplexF32`) at `n = 10^5, k = 100`** → GPU `Float32`/`ComplexF32` `StridedBasis` stays **opt-in**, and downstream `HostStagedBasis` / `GPUKrylovVec` uses **`Float64` accumulation**. |
+| `basistransform!` pointer-swap optimization | **RESOLVED — REJECTED** | Pointer swap between `b.data` and `b.buf` is **rejected** because it breaks pre-cached `colvecs` (and Julia 1.10 / non-`Memory` view rooting). Future revisit would require double wrapper sets (out of scope). |
+| Eager vs lazy `buf` allocation for `basistransform!` | **RESOLVED — LAZY** | Keep lazy allocation of `buf`, `wbuf`, `dhbuf`, `dUbuf` (avoids 2× RAM for non-restarting `LanczosIterator`/`LSMR`). |
+| `TensorMap` SU(2) `StridedBasis` support | **RESOLVED — CONFIRMED** | Contiguous flat storage + `dim(c)` weights validated on CPU (`TM_SU2` `project!` `1.34x` t12 / `4.21x` t1, `CGS2` `2.07x` t12 / `3.57x` t1) and GPU (`CuTM_SU2` `project!` `86.24x`, `CGS2` `52.53x`); `BlockTensorMap` and non-dense subtypes stay on `OrthonormalBasis`. |
 
 ---
 
