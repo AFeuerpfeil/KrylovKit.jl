@@ -224,9 +224,18 @@ end
     g3 = Zygote.gradient(A -> real(eigsolve(A, x0, 1, :SR; ishermitian = true, krylovdim = 10, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = spec)[1][1]), A_sym)
     @test all(isfinite, g3[1])
 
-    # eigsolve (BlockLanczos)
+    # eigsolve (BlockLanczos): upstream KrylovKitChainRulesCoreExt defines
+    # compute_eigsolve_pullback_data for Lanczos/Arnoldi/GMRES/BiCGStab only (not BlockLanczos+Arnoldi).
+    # Exercise alg_rrule forwarding with GMRES (which does support BlockLanczos via generic rrule).
     bx0 = Block([randn(m), randn(m)])
-    g4 = Zygote.gradient(A -> real(eigsolve(A, bx0, 1, :SR, BlockLanczos(; krylovdim = 10, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = spec))[1][1]), A_sym)
+    g4 = Zygote.gradient(
+        A -> real(eigsolve(
+            A, bx0, 1, :SR,
+            BlockLanczos(; krylovdim = 10, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = spec);
+            alg_rrule = GMRES(; krylovdim = 10, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = spec),
+        )[1][1]),
+        A_sym,
+    )
     @test all(isfinite, g4[1])
 
     # svdsolve (GKL, kwarg & explicit alg)
