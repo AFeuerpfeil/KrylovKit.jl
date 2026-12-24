@@ -28,9 +28,9 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
     # Start Lanczos iteration with A - ρ ⋅ B
     numiter = 1
     vold = v
-    V = OrthonormalBasis([v])
+    V = allocate_basis(alg.basis, v, krylovdim + 1)
+    push!(V, v)
     BV = [bv]
-    sizehint!(V, krylovdim + 1)
     sizehint!(BV, krylovdim + 1)
 
     r, α = orthogonalize!!(r, v, alg.orth) # α should be zero, otherwise ρ was miscalculated
@@ -63,8 +63,8 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
                 av, bv = genapply(f, v)
                 numops += 1
                 av = add!!(av, bv, -ρ)
-                for i in 1:K
-                    HHA[i, K + 1] = inner(V[i], av)
+                project!!(view(HHA, 1:K, K + 1), V, av)
+                @inbounds for i in 1:K
                     HHA[K + 1, i] = conj(HHA[i, K + 1])
                 end
                 K += 1
@@ -78,8 +78,8 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
                 av, bv = genapply(f, v)
                 numops += 1
                 av = add!!(av, bv, -ρ)
-                for j in 1:K
-                    HHA[j, K + 1] = inner(V[j], av)
+                project!!(view(HHA, 1:K, K + 1), V, av)
+                @inbounds for j in 1:K
                     HHA[K + 1, j] = conj(HHA[j, K + 1])
                 end
                 K += 1
@@ -191,7 +191,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
         ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
 end
 
-function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ClassicalGramSchmidt)
+function golubyerecurrence(f, ρ, V::Basis, β, orth::ClassicalGramSchmidt)
     v = V[end]
     av, bv = genapply(f, v)
     w = add!!(av, bv, -ρ)
@@ -202,7 +202,7 @@ function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ClassicalGramSc
     β = norm(w)
     return w, α, β, bv
 end
-function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ModifiedGramSchmidt)
+function golubyerecurrence(f, ρ, V::Basis, β, orth::ModifiedGramSchmidt)
     v = V[end]
     av, bv = genapply(f, v)
     w = add!!(av, bv, -ρ)
@@ -212,7 +212,7 @@ function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ModifiedGramSch
     β = norm(w)
     return w, α, β, bv
 end
-function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ClassicalGramSchmidt2)
+function golubyerecurrence(f, ρ, V::Basis, β, orth::ClassicalGramSchmidt2)
     v = V[end]
     av, bv = genapply(f, v)
     w = add!!(av, bv, -ρ)
@@ -225,13 +225,16 @@ function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ClassicalGramSc
     β = norm(w)
     return w, α, β, bv
 end
-function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ModifiedGramSchmidt2)
+function golubyerecurrence(f, ρ, V::Basis, β, orth::ModifiedGramSchmidt2)
     v = V[end]
     av, bv = genapply(f, v)
     w = add!!(av, bv, -ρ)
     w = add!!(w, V[end - 1], -β)
     w, α = orthogonalize!!(w, v, ModifiedGramSchmidt())
 
+    # Overwriting `s` is intentional: only the final overlap with `q === V[end] === v`
+    # contributes to the diagonal entry `α` (matching CGS2's `α += s[end]`).
+    # The initial `s = α` is dead; preserved verbatim for bit-identity.
     s = α
     for q in V
         w, s = orthogonalize!!(w, q, ModifiedGramSchmidt())
@@ -240,7 +243,7 @@ function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ModifiedGramSch
     β = norm(w)
     return w, α, β, bv
 end
-function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ClassicalGramSchmidtIR)
+function golubyerecurrence(f, ρ, V::Basis, β, orth::ClassicalGramSchmidtIR)
     v = V[end]
     av, bv = genapply(f, v)
     w = add!!(av, bv, -ρ)
@@ -259,7 +262,7 @@ function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ClassicalGramSc
     end
     return w, α, β, bv
 end
-function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ModifiedGramSchmidtIR)
+function golubyerecurrence(f, ρ, V::Basis, β, orth::ModifiedGramSchmidtIR)
     v = V[end]
     av, bv = genapply(f, v)
     w = add!!(av, bv, -ρ)
@@ -271,6 +274,9 @@ function golubyerecurrence(f, ρ, V::OrthonormalBasis, β, orth::ModifiedGramSch
     nold = sqrt(abs2(β) + ab2)
     while eps(one(β)) < β < orth.η * nold
         nold = β
+        # Overwriting `s` is intentional: only the final overlap with `q === V[end] === v`
+        # contributes to the diagonal entry `α` (matching CGSIR's `α += s[end]`).
+        # The initial `s = zero(α)` is dead; preserved verbatim for bit-identity.
         s = zero(α)
         for q in V
             w, s = orthogonalize!!(w, q, ModifiedGramSchmidt())
@@ -285,9 +291,11 @@ function buildHB!(HB, V, BV)
     m = length(V)
     return @inbounds for j in 1:m
         HB[j, j] = checkposdef(inner(V[j], BV[j]))
-        for i in (j + 1):m
-            HB[i, j] = inner(V[i], BV[j])
-            HB[j, i] = conj(HB[i, j])
+        if j < m
+            project!!(view(HB, (j + 1):m, j), V, BV[j], true, false, (j + 1):m)
+            for i in (j + 1):m
+                HB[j, i] = conj(HB[i, j])
+            end
         end
     end
 end

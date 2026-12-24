@@ -168,9 +168,9 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
 
     # initialize iterator
     if alg isa Lanczos
-        iter = LanczosIterator(A, w[p + 1], alg.orth)
+        iter = LanczosIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
     else
-        iter = ArnoldiIterator(A, w[p + 1], alg.orth)
+        iter = ArnoldiIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
     end
     fact = initialize(iter; verbosity = alg.verbosity)
     numops += 1
@@ -310,9 +310,9 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
             end
 
             if alg isa Lanczos
-                iter = LanczosIterator(A, w[p + 1], alg.orth)
+                iter = LanczosIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
             else
-                iter = ArnoldiIterator(A, w[p + 1], alg.orth)
+                iter = ArnoldiIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
             end
             fact = initialize!(iter, fact; verbosity = alg.verbosity)
             numops += 1

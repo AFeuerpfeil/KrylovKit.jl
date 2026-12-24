@@ -150,7 +150,8 @@ function svdsolve(
             maxiter = alg.maxiter,
             eager = alg.eager,
             orth = alg.orth,
-            verbosity = alg.verbosity
+            verbosity = alg.verbosity,
+            basis = alg.basis
         )
     )
     krylovdim = alg.krylovdim
@@ -161,7 +162,7 @@ function svdsolve(
     ## FIRST ITERATION: setting up
     numiter = 1
     # initialize GKL factorization
-    iter = GKLIterator(A, x₀, alg.orth)
+    iter = GKLIterator(A, x₀, alg.orth; basis = alg.basis, maxdim = krylovdim)
     fact = initialize(iter; verbosity = alg.verbosity)
     numops = 2
     sizehint!(fact, krylovdim)
