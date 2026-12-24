@@ -247,6 +247,6 @@ end
 
     # linsolve (GMRES, verifies Tuple/vector fallback in rrule)
     A_lin = A_ns + (maximum(abs, eigvals(A_ns)) + 2.0) * I
-    g7 = Zygote.gradient(A -> sum(abs2, linsolve(A, x0, GMRES(; krylovdim = 10, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = spec))[1]), A_lin)
+    g7 = Zygote.gradient(A -> sum(abs2, linsolve(A, x0, zero(x0), GMRES(; krylovdim = 10, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = spec))[1]), A_lin)
     @test all(isfinite, g7[1])
 end
