@@ -493,6 +493,14 @@ function Base.push!(b::StridedBasis, v)
     return b
 end
 
+# Resolve Aqua ambiguity with Base.push!(::Basis{T}, ::Block{T}) in factorizations/blocklanczos.jl.
+function Base.push!(b::StridedBasis{T}, blk::Block{T}) where {T}
+    for i in 1:length(blk)
+        push!(b, blk[i])
+    end
+    return b
+end
+
 function Base.pop!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot pop! from an empty StridedBasis"))
     out = _copy_owned(b.proto, view(b.data, :, b.k))

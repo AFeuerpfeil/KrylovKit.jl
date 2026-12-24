@@ -37,4 +37,12 @@ for k in collect(keys(testsuite))
     end
 end
 
-runtests(KrylovKit, ARGS; testsuite, init_code)
+ptr_env = Pair{String, String}[]
+if haskey(ENV, "KRYLOVKIT_EXPECT_4THREADS")
+    push!(ptr_env, "KRYLOVKIT_EXPECT_4THREADS" => ENV["KRYLOVKIT_EXPECT_4THREADS"])
+end
+ptr_exeflags = Base.julia_cmd().exec[2:end]
+if Threads.nthreads() > 1 && !any(f -> startswith(f, "-t") || startswith(f, "--threads"), ptr_exeflags)
+    push!(ptr_exeflags, "--threads=$(Threads.nthreads())")
+end
+runtests(KrylovKit, ARGS; testsuite, init_code, env = ptr_env, exeflags = ptr_exeflags)

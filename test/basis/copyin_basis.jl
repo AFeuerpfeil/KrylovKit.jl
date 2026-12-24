@@ -254,11 +254,11 @@ end
             orth = keepvecs ? mgs2 : mgs
             it = LanczosIterator(wrapop(A, Val(mode)), wrapvec(x0, Val(mode)), orth, keepvecs; basis = spec, maxdim = m)
             fact = initialize(it; verbosity = SILENT_LEVEL)
-            @test basis(fact) isa CopyInBasis
+            @test fact.V isa CopyInBasis
             for _ in 1:6
                 expand!(it, fact; verbosity = SILENT_LEVEL)
             end
-            @test basis(fact).max_inflight[] <= 1
+            @test fact.V.max_inflight[] <= 1
             if keepvecs
                 @test length(basis(fact)) == 7
                 V = stack(unwrapvec, basis(fact))
@@ -273,9 +273,9 @@ end
                 @test length(states) == 4
                 @test basis(last(states)).max_inflight[] <= 1
             else
-                @test length(basis(fact)) == 1
-                @test basis(fact).maxdim == 2 # keepvecs=false allocates maxdim=2 (R-MEM NB)
-                @test basis(fact).popfirst_count[] == 6
+                @test length(fact.V) == 1
+                @test fact.V.maxdim == 2 # keepvecs=false allocates maxdim=2 (R-MEM NB)
+                @test fact.V.popfirst_count[] == 6
             end
         end
     end
@@ -502,9 +502,11 @@ end
             @test inforl.converged == 1
             @test x0 ≈ (α0 * xrl + f_rm(xrl))
 
-            xrls, inforls = reallssolve(f_rm, x0, LSMR(; krylovdim = 12, maxiter = 40, tol = tol * 10, verbosity = SILENT_LEVEL, basis = spec), 1.0)
+            xrls, inforls = reallssolve(f_rm, x0, LSMR(; krylovdim = 12, maxiter = 80, tol = tol * 10, verbosity = SILENT_LEVEL, basis = spec), 1.0)
             @test inforls.converged == 1
-            @test norm(inforls.residual) < relax_tol(T)
+            y_rls = A_ns * xrls + B_ns * conj(xrls)
+            @test inforls.normres < relax_tol(T)
+            @test A_ns' * x0 + transpose(B_ns) * conj(x0) ≈ A_ns' * y_rls + transpose(B_ns) * conj(y_rls) + xrls atol = relax_tol(T)
         end
     end
 

@@ -130,7 +130,7 @@ end
     # Constructor validation
     @test_throws ArgumentError StridedBasis(zeros(5, 3), -1, zeros(5))
     @test_throws ArgumentError StridedBasis(zeros(5, 3), 4, zeros(5))
-    @test_throws ArgumentError StridedBasis(zeros(5, 3), 0, zeros(5), ones(4))
+    @test_throws DimensionMismatch StridedBasis(zeros(5, 3), 0, zeros(5), ones(4))
 end
 
 @testset "StridedBasis ownership, copy_basis, deepcopy, overflow & popfirst! (k=5)" begin
@@ -207,7 +207,7 @@ end
     for _ in 1:5
         expand!(it_nokv, f_nokv; verbosity = SILENT_LEVEL)
     end
-    @test length(basis(f_nokv)) == 1
+    @test length(f_nokv.V) == 1
 end
 
 @testset "StridedBasis kernels: length(r)==0, NaN hard-zero, rectangular basistransform!, Givens, Householder" begin
@@ -285,7 +285,7 @@ end
         end
 
         # rmul! Householder
-        H, _ = KrylovKit.householder(randn(T, 4), 2:5)
+        H, _ = KrylovKit.householder(randn(T, k), 2:5)
         b_str2 = copy_basis(b)
         b_ort2 = OrthonormalBasis([copy(b[j]) for j in 1:k])
         rmul!(b_str2, H)

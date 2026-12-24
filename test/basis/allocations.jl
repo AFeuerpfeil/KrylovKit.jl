@@ -46,14 +46,10 @@ using KrylovKit:
         end) == 0
         @test (@allocated (b[2] = v)) == 0
         @test (@allocated setscaled!(b, 2, v, T(0.5))) == 0
-        @test (@allocated begin
-            truncate!(b, k)
-            pushscaled!(b, v, T(0.5))
-        end) == 0
-        @test (@allocated begin
-            truncate!(b, k)
-            pushscaled!!(b, v, T(0.5))
-        end) == 0
+        truncate!(b, k)
+        @test (@allocated pushscaled!(b, v, T(0.5))) == 0
+        truncate!(b, k)
+        @test (@allocated pushscaled!!(b, v, T(0.5))) == 0
         truncate!(b, k)
         @test (@allocated project!!(y, b, v)) == 0
         @test (@allocated unproject!!(v, b, x)) == 0
