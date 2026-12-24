@@ -113,11 +113,29 @@ end
         rank1update!(bn, CuArray(uh), ch, T(0.8), zero(T))
         @test Array(bn.data[:, 1:k]) ≈ T(0.8) * (uh * ch') atol = 1.0f-4
 
-        # Rectangular basistransform! preserves length(b) == k
+        # Rectangular basistransform! preserves length(b) == k (including SubArray/Adjoint host U)
         Uh = Matrix(qr(randn(T, k, 4)).Q)
         basistransform!(b, Uh)
         @test length(b) == k
         @test Array(b.data[:, 1:4]) ≈ Qh * Uh atol = 1.0f-4
+
+        Uh_big = Matrix(qr(randn(T, k, k)).Q)
+        U_sub = view(view(Uh_big, 1:k, 1:k), :, 1:4)
+        b_prev = Array(b.data[:, 1:k])
+        basistransform!(b, U_sub)
+        @test Array(b.data[:, 1:4]) ≈ b_prev * U_sub atol = 1.0f-4
+
+        U_adj = view(Uh_big', :, 1:4)
+        b_prev2 = Array(b.data[:, 1:k])
+        basistransform!(b, U_adj)
+        @test Array(b.data[:, 1:4]) ≈ b_prev2 * U_adj atol = 1.0f-4
+
+        # Non-contiguous host row views in project!! / unproject!!
+        M_row = fill(T(NaN), 3, k)
+        project!!(view(M_row, 2, :), b, xd, one(T), zero(T))
+        @test view(M_row, 2, :) ≈ Array(b.data[:, 1:k])' * xh atol = 1.0f-4
+        unproject!!(yd, b, view(M_row, 2, :), one(T), zero(T))
+        @test Array(yd) ≈ Array(b.data[:, 1:k]) * view(M_row, 2, :) atol = 1.0f-4
 
         # Givens rmul!
         cg = real(T)(0.6)

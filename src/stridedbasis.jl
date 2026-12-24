@@ -683,6 +683,85 @@ function _weighted_flat!(b::StridedBasis{<:Any, S}, xflat::AbstractVector) where
     end
 end
 
+# Host <-> device staging helpers (prevent scalar indexing on non-contiguous host views)
+@inline function _hbuf_vec(hbuf::Vector{S}, n::Int) where {S}
+    @static if VERSION >= v"1.11"
+        mem = unsafe_wrap(Memory{S}, pointer(hbuf), n)
+        return Base.wrap(Array, mem, (n,))
+    else
+        return unsafe_wrap(Array, pointer(hbuf), (n,); own = false)
+    end
+end
+
+function _copy_host_to_dev!(
+        dx::AbstractVector{S}, x::AbstractVector{S}, hbuf::AbstractVector{S}
+    ) where {S}
+    n = length(x)
+    if x isa Array{S, 1}
+        copyto!(dx, x)
+    elseif hbuf isa Vector{S} && n <= length(hbuf)
+        if x isa SubArray && parent(x) === hbuf && parentindices(x) == (1:n,)
+            GC.@preserve hbuf copyto!(dx, _hbuf_vec(hbuf, n))
+        elseif !Base.mightalias(hbuf, x)
+            GC.@preserve hbuf begin
+                hx = _hbuf_vec(hbuf, n)
+                copyto!(hx, x)
+                copyto!(dx, hx)
+            end
+        else
+            tmp = Vector{S}(undef, n)
+            copyto!(tmp, x)
+            copyto!(dx, tmp)
+        end
+    else
+        tmp = Vector{S}(undef, n)
+        copyto!(tmp, x)
+        copyto!(dx, tmp)
+    end
+    return dx
+end
+
+function _copy_dev_to_host!(
+        y::AbstractVector{S}, dy::AbstractVector{S}, hbuf::AbstractVector{S}
+    ) where {S}
+    n = length(y)
+    if y isa Array{S, 1}
+        copyto!(y, dy)
+    elseif hbuf isa Vector{S} && n <= length(hbuf)
+        if y isa SubArray && parent(y) === hbuf && parentindices(y) == (1:n,)
+            GC.@preserve hbuf copyto!(_hbuf_vec(hbuf, n), dy)
+        elseif !Base.mightalias(hbuf, y)
+            GC.@preserve hbuf begin
+                hy = _hbuf_vec(hbuf, n)
+                copyto!(hy, dy)
+                copyto!(y, hy)
+            end
+        else
+            tmp = Vector{S}(undef, n)
+            copyto!(tmp, dy)
+            copyto!(y, tmp)
+        end
+    else
+        tmp = Vector{S}(undef, n)
+        copyto!(tmp, dy)
+        copyto!(y, tmp)
+    end
+    return y
+end
+
+function _copy_host_mat_to_dev!(
+        dU::AbstractMatrix{S}, U::AbstractMatrix{S}
+    ) where {S}
+    if U isa Matrix{S}
+        copyto!(dU, U)
+    else
+        Utmp = Matrix{S}(undef, size(U, 1), size(U, 2))
+        copyto!(Utmp, U)
+        copyto!(dU, Utmp)
+    end
+    return dU
+end
+
 function project!!(
         y::AbstractVector, b::StridedBasis{<:Any, S}, x,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
@@ -701,9 +780,9 @@ function project!!(
         βs = iszero(β) ? false : convert(S, β)
         if _is_device_matrix(b.data) && !_is_device_vector(y)
             dy = view(_ensure_dhbuf!(b), 1:nr)
-            iszero(β) || copyto!(dy, y)
+            iszero(β) || _copy_host_to_dev!(dy, y, b.hbuf)
             mul!(dy, Vr', xw, a, βs)
-            copyto!(y, dy)
+            _copy_dev_to_host!(y, dy, b.hbuf)
         else
             mul!(y, Vr', xw, a, βs)
         end
@@ -729,7 +808,7 @@ function unproject!!(
         βs = iszero(β) ? false : convert(S, β)
         if _is_device_matrix(b.data) && !_is_device_vector(x)
             dx = view(_ensure_dhbuf!(b), 1:nr)
-            copyto!(dx, x)
+            _copy_host_to_dev!(dx, x, b.hbuf)
             mul!(fy, Vr, dx, a, βs)
         else
             mul!(fy, Vr, x, a, βs)
@@ -776,7 +855,7 @@ end
         if _is_device_matrix(b.data) && !_is_device_vector(x)
             βs = iszero(β) ? false : convert(S, β)
             dx = view(_ensure_dhbuf!(b), 1:nr)
-            copyto!(dx, x)
+            _copy_host_to_dev!(dx, x, b.hbuf)
             mul!(Vr, reshape(fy, :, 1), dx', a, βs)
         elseif S <: LinearAlgebra.BlasFloat && Vr isa StridedMatrix{S} &&
                 fy isa StridedVector{S} && x isa StridedVector{S}
@@ -809,8 +888,8 @@ function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
     Vsrc = view(b.data, :, 1:m)
     Bdst = view(buf, :, 1:n)
     if _is_device_matrix(b.data) && !_is_device_matrix(U)
-        dU = view(_ensure_dUbuf!(b), 1:m, 1:n)
-        copyto!(dU, U)
+        dU = reshape(view(vec(_ensure_dUbuf!(b)), 1:(m * n)), m, n)
+        _copy_host_mat_to_dev!(dU, U)
         mul!(Bdst, Vsrc, dU)
     else
         mul!(Bdst, Vsrc, U)
