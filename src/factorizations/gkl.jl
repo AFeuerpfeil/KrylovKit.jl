@@ -1,5 +1,5 @@
 """
-    mutable struct GKLFactorization{TU,TV,S<:Real}
+    mutable struct GKLFactorization{TU,TV,S<:Real,BU<:Basis{TU},BV<:Basis{TV}}
 
 Structure to store a Golub-Kahan-Lanczos (GKL) bidiagonal factorization of a linear map `A`
 of the form
@@ -11,11 +11,12 @@ A' * U = V * B'
 
 For a given GKL factorization `fact` of length `k = length(fact)`, the two bases `U` and `V`
 are obtained via [`basis(fact, Val(:U))`](@ref basis) and `basis(fact, Val(:V))`. Here,
-`U` and `V` are instances of [`OrthonormalBasis{T}`](@ref Basis), with also
-`length(U) == length(V) == k` and where `T` denotes the type of vector like objects used in
+`U` and `V` are instances of [`Basis`](@ref Basis) (by default
+[`OrthonormalBasis`](@ref OrthonormalBasis)), with also
+`length(U) == length(V) == k` and where `TU` and `TV` denote the types of vector like objects used in
 the problem. The Rayleigh quotient `B` is obtained as [`rayleighquotient(fact)`](@ref) and
 is of type `Bidiagonal{S<:Number}` with `size(B) == (k,k)`. The residual `r` is
-obtained as [`residual(fact)`](@ref) and is of type `T`. One can also query
+obtained as [`residual(fact)`](@ref) and is of type `TU`. One can also query
 [`normres(fact)`](@ref) to obtain `norm(r)`, the norm of the residual. The vector `b` has no
 dedicated name but can be obtained via [`rayleighextension(fact)`](@ref). It takes the
 default value ``e_k``, i.e. the unit vector of all zeros and a one in the last entry, which
@@ -28,14 +29,19 @@ A GKL factorization `fact` can be destructured as `U, V, B, r, nr, b = fact` wit
 See also [`GKLIterator`](@ref) for an iterator that constructs a progressively expanding
 GKL factorizations of a given linear map and a starting vector `u₀`.
 """
-mutable struct GKLFactorization{TU, TV, S <: Real}
+mutable struct GKLFactorization{TU, TV, S <: Real, BU <: Basis{TU}, BV <: Basis{TV}}
     k::Int # current Krylov dimension
-    U::OrthonormalBasis{TU} # basis of length k
-    V::OrthonormalBasis{TV} # basis of length k
+    U::BU # basis of length k
+    V::BV # basis of length k
     αs::Vector{S}
     βs::Vector{S}
     r::TU
 end
+
+copy_factorization(state::GKLFactorization) = GKLFactorization(
+    state.k, copy_basis(state.U), copy_basis(state.V),
+    copy(state.αs), copy(state.βs), deepcopy(state.r)
+)
 
 Base.length(F::GKLFactorization) = F.k
 Base.sizehint!(F::GKLFactorization, n) = begin
@@ -66,8 +72,8 @@ Base.iterate(F::GKLFactorization, ::Val{:done}) = nothing
 
 Return the list of basis vectors of a [`GKLFactorization`](@ref), where `which` should take
 the value `:U` or `:V` and indicates which set of basis vectors (in the domain or in the
-codomain of the corresponding linear map) should be returned. The return type is an
-`OrthonormalBasis{T}`, where `T` represents the type of the vectors used by the problem.
+codomain of the corresponding linear map) should be returned. The return type is a subtype of
+`Basis`, where `TU`/`TV` represent the types of the vectors used by the problem.
 """
 function basis(F::GKLFactorization, ::Val{UV}) where {UV}
     length(F.U) == F.k || error("Not keeping vectors during GKL bidiagonalization")
@@ -83,8 +89,8 @@ rayleighextension(F::GKLFactorization) = SimpleBasisVector(F.k, F.k)
 
 # GKL iteration for constructing the orthonormal basis of a Krylov subspace.
 """
-    struct GKLIterator{F,TU,O<:Orthogonalizer}
-    GKLIterator(f, u₀, [orth::Orthogonalizer = KrylovDefaults.orth, keepvecs::Bool = true])
+    struct GKLIterator{F,TU,O<:Orthogonalizer,B<:AbstractBasisSpec}
+    GKLIterator(f, u₀, [orth::Orthogonalizer = KrylovDefaults.orth, keepvecs::Bool = true]; basis::AbstractBasisSpec = KrylovDefaults.basis, maxdim::Int = KrylovDefaults.krylovdim[])
 
 Iterator that takes a general linear map `f::F` and an initial vector `u₀::TU` and generates
 an expanding `GKLFactorization` thereof. In particular, `GKLIterator` implements the
@@ -142,25 +148,49 @@ and `expand!(::GKLIterator, ::GKLFactorization)`(@ref) expands the factorization
 See also [`initialize!(::GKLIterator, ::GKLFactorization)`](@ref) to initialize in an
 already existing factorization (most information will be discarded) and
 [`shrink!(::GKLIterator, k)`](@ref) to shrink an existing factorization down to length `k`.
+
+When using a fixed-capacity preallocated basis (`basis::AbstractBasisSpec`), `maxdim` sets the fixed
+basis capacity and must be at least the maximum Krylov dimension reached (i.e. `1` plus the
+number of [`expand!`](@ref) steps, or the number of `expand!` steps if `expand!` is capped at
+`maxdim - 1`).
 """
-struct GKLIterator{F, TU, O <: Orthogonalizer}
+struct GKLIterator{F, TU, O <: Orthogonalizer, B <: AbstractBasisSpec}
     operator::F
     u₀::TU
     orth::O
     keepvecs::Bool
-    function GKLIterator{F, TU, O}(
-            operator::F, u₀::TU, orth::O, keepvecs::Bool
-        ) where {F, TU, O <: Orthogonalizer}
+    basis::B
+    maxdim::Int
+    function GKLIterator{F, TU, O, B}(
+            operator::F, u₀::TU, orth::O, keepvecs::Bool, basis::B, maxdim::Int
+        ) where {F, TU, O <: Orthogonalizer, B <: AbstractBasisSpec}
         if !keepvecs && isa(orth, Reorthogonalizer)
             error("Cannot use reorthogonalization without keeping all Krylov vectors")
         end
-        return new{F, TU, O}(operator, u₀, orth, keepvecs)
+        return new{F, TU, O, B}(operator, u₀, orth, keepvecs, basis, maxdim)
     end
 end
-function GKLIterator(
-        operator::F, u₀::TU, orth::O = KrylovDefaults.orth, keepvecs::Bool = true
+function GKLIterator{F, TU, O}(
+        operator::F, u₀::TU, orth::O, keepvecs::Bool
     ) where {F, TU, O <: Orthogonalizer}
-    return GKLIterator{F, TU, O}(operator, u₀, orth, keepvecs)
+    basis = KrylovDefaults.basis
+    return GKLIterator{F, TU, O, typeof(basis)}(
+        operator, u₀, orth, keepvecs, basis, KrylovDefaults.krylovdim[]
+    )
+end
+function GKLIterator(
+        operator::F, u₀::TU, orth::O, keepvecs::Bool, basis::B, maxdim::Int
+    ) where {F, TU, O <: Orthogonalizer, B <: AbstractBasisSpec}
+    return GKLIterator{F, TU, O, B}(operator, u₀, orth, keepvecs, basis, maxdim)
+end
+function GKLIterator(
+        operator::F, u₀::TU, orth::O = KrylovDefaults.orth, keepvecs::Bool = true;
+        basis::AbstractBasisSpec = KrylovDefaults.basis,
+        maxdim::Int = KrylovDefaults.krylovdim[]
+    ) where {F, TU, O <: Orthogonalizer}
+    return GKLIterator{F, TU, O, typeof(basis)}(
+        operator, u₀, orth, keepvecs, basis, maxdim
+    )
 end
 
 Base.IteratorSize(::Type{<:GKLIterator}) = Base.SizeUnknown()
@@ -175,7 +205,7 @@ function Base.iterate(iter::GKLIterator, state::GKLFactorization)
     if nr < eps(typeof(nr))
         return nothing
     else
-        state = expand!(iter, deepcopy(state))
+        state = expand!(iter, copy_factorization(state))
         return state, state
     end
 end
@@ -203,8 +233,11 @@ function initialize(iter::GKLIterator; verbosity::Int = KrylovDefaults.verbosity
     r = add!!(r, u, -α)
     β = norm(r)
 
-    U = OrthonormalBasis([u])
-    V = OrthonormalBasis([v])
+    maxdim = iter.maxdim
+    U = allocate_basis(iter.basis, u, maxdim)
+    push!(U, u)
+    V = allocate_basis(iter.basis, v, maxdim)
+    push!(V, v)
     S = real(T)
     αs = S[α]
     βs = S[β]
@@ -218,14 +251,13 @@ function initialize!(
         verbosity::Int = KrylovDefaults.verbosity[]
     )
     U = state.U
-    while length(U) > 1
-        pop!(U)
-    end
+    truncate!(U, 1)
     V = empty!(state.V)
     αs = empty!(state.αs)
     βs = empty!(state.βs)
 
-    u = scale!!(U[1], iter.u₀, 1 / norm(iter.u₀))
+    setscaled!(U, 1, iter.u₀, 1 / norm(iter.u₀))
+    u = U[1]
     v = apply_adjoint(iter.operator, u)
     α = norm(v)
     v = scale!!(v, inv(α))
@@ -251,7 +283,7 @@ function expand!(
     U = state.U
     V = state.V
     r = state.r
-    U = push!(U, scale!!(r, 1 / βold))
+    pushscaled!!(U, r, 1 / βold)
     v, r, α, β = gklrecurrence(iter.operator, U, V, βold, iter.orth)
 
     push!(V, v)
@@ -273,10 +305,8 @@ function shrink!(state::GKLFactorization, k; verbosity::Int = KrylovDefaults.ver
     length(state) <= k && return state
     U = state.U
     V = state.V
-    while length(V) > k + 1
-        pop!(U)
-        pop!(V)
-    end
+    truncate!(U, k + 1)
+    truncate!(V, k + 1)
     pop!(V)
     r = pop!(U)
     resize!(state.αs, k)
@@ -292,7 +322,7 @@ end
 
 # Golub-Kahan-Lanczos recurrence relation
 function gklrecurrence(
-        operator, U::OrthonormalBasis, V::OrthonormalBasis, β, orth::Union{ClassicalGramSchmidt, ModifiedGramSchmidt}
+        operator, U::Basis, V::Basis, β, orth::Union{ClassicalGramSchmidt, ModifiedGramSchmidt}
     )
     u = U[end]
     v = apply_adjoint(operator, u)
@@ -306,7 +336,7 @@ function gklrecurrence(
     return v, r, α, β
 end
 function gklrecurrence(
-        operator, U::OrthonormalBasis, V::OrthonormalBasis, β, orth::ClassicalGramSchmidt2
+        operator, U::Basis, V::Basis, β, orth::ClassicalGramSchmidt2
     )
     u = U[end]
     v = apply_adjoint(operator, u)
@@ -322,7 +352,7 @@ function gklrecurrence(
     return v, r, α, β
 end
 function gklrecurrence(
-        operator, U::OrthonormalBasis, V::OrthonormalBasis, β, orth::ModifiedGramSchmidt2
+        operator, U::Basis, V::Basis, β, orth::ModifiedGramSchmidt2
     )
     u = U[end]
     v = apply_adjoint(operator, u)
@@ -345,7 +375,7 @@ function gklrecurrence(
     return v, r, α, β
 end
 function gklrecurrence(
-        operator, U::OrthonormalBasis, V::OrthonormalBasis, β, orth::ClassicalGramSchmidtIR
+        operator, U::Basis, V::Basis, β, orth::ClassicalGramSchmidtIR
     )
     u = U[end]
     v = apply_adjoint(operator, u)
@@ -372,7 +402,7 @@ function gklrecurrence(
     return v, r, α, β
 end
 function gklrecurrence(
-        operator, U::OrthonormalBasis, V::OrthonormalBasis, β, orth::ModifiedGramSchmidtIR
+        operator, U::Basis, V::Basis, β, orth::ModifiedGramSchmidtIR
     )
     u = U[end]
     v = apply_adjoint(operator, u)

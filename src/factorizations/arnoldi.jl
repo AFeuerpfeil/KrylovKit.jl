@@ -1,5 +1,5 @@
 """
-    mutable struct ArnoldiFactorization{T,S} <: KrylovFactorization{T,S}
+    mutable struct ArnoldiFactorization{T,S,VB<:Basis{T}} <: KrylovFactorization{T,S}
 
 Structure to store an Arnoldi factorization of a linear map `A` of the form
 
@@ -8,8 +8,9 @@ A * V = V * B + r * b'
 ```
 
 For a given Arnoldi factorization `fact` of length `k = length(fact)`, the basis `V` is
-obtained via [`basis(fact)`](@ref basis) and is an instance of [`OrthonormalBasis{T}`](@ref
-Basis), with also `length(V) == k` and where `T` denotes the type of vector like objects
+obtained via [`basis(fact)`](@ref basis) and is an instance of [`Basis{T}`](@ref Basis)
+(by default [`OrthonormalBasis{T}`](@ref OrthonormalBasis)), with also `length(V) == k` and
+where `T` denotes the type of vector like objects
 used in the problem. The Rayleigh quotient `B` is obtained as
 [`rayleighquotient(fact)`](@ref) and is of type [`B::PackedHessenberg{S<:Number}`](@ref
 PackedHessenberg) with `size(B) == (k,k)`. The residual `r` is obtained as
@@ -28,12 +29,16 @@ Arnoldi factorizations of a given linear map and a starting vector. See
 [`LanczosFactorization`](@ref) and [`LanczosIterator`](@ref) for a Krylov factorization that
 is optimized for real symmetric or complex hermitian linear maps.
 """
-mutable struct ArnoldiFactorization{T, S} <: KrylovFactorization{T, S}
+mutable struct ArnoldiFactorization{T, S, VB <: Basis{T}} <: KrylovFactorization{T, S}
     k::Int # current Krylov dimension
-    V::OrthonormalBasis{T} # basis of length k
+    V::VB # basis of length k
     H::Vector{S} # stores the Hessenberg matrix in packed form
     r::T # residual
 end
+
+copy_factorization(state::ArnoldiFactorization) = ArnoldiFactorization(
+    state.k, copy_basis(state.V), copy(state.H), deepcopy(state.r)
+)
 
 Base.length(F::ArnoldiFactorization) = F.k
 Base.sizehint!(F::ArnoldiFactorization, n) = begin
@@ -52,8 +57,8 @@ rayleighextension(F::ArnoldiFactorization) = SimpleBasisVector(F.k, F.k)
 
 # Arnoldi iteration for constructing the orthonormal basis of a Krylov subspace.
 """
-    struct ArnoldiIterator{F,T,O<:Orthogonalizer} <: KrylovIterator{F,T}
-    ArnoldiIterator(f, v₀, [orth::Orthogonalizer = KrylovDefaults.orth])
+    struct ArnoldiIterator{F,T,O<:Orthogonalizer,B<:AbstractBasisSpec} <: KrylovIterator{F,T}
+    ArnoldiIterator(f, v₀, [orth::Orthogonalizer = KrylovDefaults.orth]; basis::AbstractBasisSpec = KrylovDefaults.basis, maxdim::Int = KrylovDefaults.krylovdim[])
 
 Iterator that takes a general linear map `f::F` and an initial vector `v₀::T` and generates
 an expanding `ArnoldiFactorization` thereof. In particular, `ArnoldiIterator` iterates over
@@ -107,13 +112,33 @@ factorization in place. See also [`initialize!(::KrylovIterator,
 ::KrylovFactorization)`](@ref) to initialize in an already existing factorization (most
 information will be discarded) and [`shrink!(::KrylovFactorization, k)`](@ref) to shrink an
 existing factorization down to length `k`.
+
+When using a fixed-capacity preallocated basis (`basis::AbstractBasisSpec`), `maxdim` sets the fixed
+basis capacity and must be at least the number of [`expand!`](@ref) steps plus `1` (the
+maximum Krylov dimension reached).
 """
-struct ArnoldiIterator{F, T, O <: Orthogonalizer} <: KrylovIterator{F, T}
+struct ArnoldiIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: KrylovIterator{F, T}
     operator::F
     x₀::T
     orth::O
+    basis::B
+    maxdim::Int
 end
-ArnoldiIterator(A, x₀) = ArnoldiIterator(A, x₀, KrylovDefaults.orth)
+function ArnoldiIterator{F, T, O}(
+        operator::F, x₀::T, orth::O
+    ) where {F, T, O <: Orthogonalizer}
+    basis = KrylovDefaults.basis
+    return ArnoldiIterator{F, T, O, typeof(basis)}(
+        operator, x₀, orth, basis, KrylovDefaults.krylovdim[]
+    )
+end
+function ArnoldiIterator(
+        A, x₀, orth = KrylovDefaults.orth;
+        basis::AbstractBasisSpec = KrylovDefaults.basis,
+        maxdim::Int = KrylovDefaults.krylovdim[]
+    )
+    return ArnoldiIterator(A, x₀, orth, basis, maxdim)
+end
 
 Base.IteratorSize(::Type{<:ArnoldiIterator}) = Base.SizeUnknown()
 Base.IteratorEltype(::Type{<:ArnoldiIterator}) = Base.EltypeUnknown()
@@ -127,7 +152,7 @@ function Base.iterate(iter::ArnoldiIterator, state)
     if nr < eps(typeof(nr))
         return nothing
     else
-        state = expand!(iter, deepcopy(state))
+        state = expand!(iter, copy_factorization(state))
         return state, state
     end
 end
@@ -166,7 +191,8 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
             β = norm(r)
         end
     end
-    V = OrthonormalBasis([v])
+    V = allocate_basis(iter.basis, v, iter.maxdim)
+    push!(V, v)
     H = T[α, β]
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"
@@ -179,12 +205,10 @@ function initialize!(
     )
     x₀ = iter.x₀
     V = state.V
-    while length(V) > 1
-        pop!(V)
-    end
+    truncate!(V, 1)
     H = empty!(state.H)
 
-    V[1] = scale!!(V[1], x₀, 1 / norm(x₀))
+    setscaled!(V, 1, x₀, 1 / norm(x₀))
     w = apply(iter.operator, V[1])
     r, α = orthogonalize!!(w, V[1], iter.orth)
     β = norm(r)
@@ -206,7 +230,7 @@ function expand!(
     H = state.H
     r = state.r
     β = normres(state)
-    push!(V, scale(r, 1 / β))
+    pushscaled!(V, r, 1 / β)
     m = length(H)
     resize!(H, m + k + 1)
     r, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth)
@@ -221,9 +245,7 @@ function shrink!(state::ArnoldiFactorization, k; verbosity::Int = KrylovDefaults
     length(state) <= k && return state
     V = state.V
     H = state.H
-    while length(V) > k + 1
-        pop!(V)
-    end
+    truncate!(V, k + 1)
     r = pop!(V)
     resize!(H, (k * k + 3 * k) >> 1)
     state.k = k
@@ -237,7 +259,7 @@ end
 
 # Arnoldi recurrence: simply use provided orthonormalization routines
 function arnoldirecurrence!!(
-        operator, V::OrthonormalBasis, h::AbstractVector, orth::Orthogonalizer
+        operator, V::Basis, h::AbstractVector, orth::Orthogonalizer
     )
     w = apply(operator, last(V))
     r, h = orthogonalize!!(w, V, h, orth)
