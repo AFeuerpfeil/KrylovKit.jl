@@ -34,10 +34,12 @@ compatibility.
 
 ## Basis Specifications & Selection
 
-Two types are exported for selecting a basis backend:
+Three types are exported for selecting a basis backend:
 
 - `AbstractBasisSpec`: supertype for lightweight, immutable basis specifications.
 - `OrthonormalBasisSpec`: default specification allocating `OrthonormalBasis{T}`.
+- `StridedBasisSpec`: opt-in specification allocating a contiguous column-major
+  `StridedBasis` backed by a single preallocated matrix.
 
 The `basis` keyword argument (defaulting to `KrylovDefaults.basis`) is accepted by all
 basis-using algorithms (`Lanczos`, `BlockLanczos`, `GKL`, `Arnoldi`, `BiArnoldi`, `GolubYe`,
@@ -173,11 +175,105 @@ Returns `true` if concurrent `getindex(b, i)` reads from multiple Julia threads 
 subtypes and `true` for `OrthonormalBasis`. Generic `project!!` and `basistransform!`
 fallbacks spawn Julia threads only when `is_threadsafe_basis(b) && get_num_threads() > 1`.
 
+## Built-In `StridedBasis`
+
+`StridedBasisSpec()` allocates a `KrylovKit.StridedBasis` storing all Krylov vectors as
+columns of a single preallocated `(n, maxdim)` matrix (`Matrix{S}` on CPU, or `CuMatrix{S}`
+on GPU via the `KrylovKitCUDAExt` weak-dependency extension).
+
+`StridedBasisSpec()` is **opt-in**; `OrthonormalBasisSpec()` remains the default to preserve
+exact bit-identity and existing memory behavior.
+
+### Usage & Orthogonalizer Recommendation
+
+Because `StridedBasis` turns `project!!` and `unproject!!` into BLAS-2 `gemv` calls (and
+`basistransform!` into BLAS-3 `gemm`), it pairs best with classical Gram-Schmidt with
+reorthogonalization (`ClassicalGramSchmidt2()`):
+
+```julia
+alg = Arnoldi(; krylovdim = 40, orth = ClassicalGramSchmidt2(), basis = StridedBasisSpec())
+vals, vecs, info = eigsolve(A, x0, 3, :LM, alg)
+```
+
+Modified Gram-Schmidt (`ModifiedGramSchmidt2()`) is supported via a sequential column loop
+(including a fused single-pass weighted loop on CPU), which preserves MGS2 orthogonality
+with modest speedups over `OrthonormalBasis`.
+
+### Opt-In Flat-Storage Traits
+
+`Array{S,N}` / `DenseVector{S}` (CPU, for `isbitstype` numeric `S`) and `CuArray{S}` (via
+`KrylovKitCUDAExt`) are supported out of the box. Unsupported types (including `Tuple`,
+`InnerProductVec`, non-contiguous arrays, and non-`isbitstype` eltypes such as `BigFloat`)
+automatically fall back to `OrthonormalBasis{T}`.
+
+External vector types can opt into `StridedBasis` without type piracy by implementing these
+unexported traits in `KrylovKit`:
+
+| Trait | Default | Purpose |
+| :--- | :--- | :--- |
+| `flatstorage(x)` | `nothing` | Return a contiguous 1D view/alias of `x`'s numerical storage, or `nothing` if unsupported. |
+| `flatcompatible(proto, x)` | checks length & eltype | Verify that `x` matches the layout/spaces/eltype of `proto`. |
+| `wrapflat(proto, col)` | *(required if `flatstorage !== nothing`)* | Wrap a column vector `col` (aliasing it, zero copy) into a value of `proto`'s type. On CPU, `StridedBasis` pre-caches zero-offset `Array{S,N}` views (`memoryrefoffset == 1` on Julia ≥ 1.11) once at allocation time. |
+| `innerweights(x)` | `nothing` | Optional real positive per-element diagonal weights `w` such that `inner(x, y) == dot(flatstorage(x), w .* flatstorage(y))` (e.g. non-abelian symmetry sector multiplicities). Columns remain stored unweighted; `w` is applied only during inner products. |
+| `flatalloc(proto, maxdim)` | `similar(fv, eltype(fv), (length(fv), maxdim))` | Allocate the backing `(n, maxdim)` matrix on the same device as `proto`. |
+
+### Memory, Ownership & Scratch Buffers
+
+- **Pre-cached column views**: `getindex(b, i)` returns a pre-cached column view with zero
+  per-call allocation. Views are valid only while `b` is alive and slot `i` is not mutated
+  or shifted by `popfirst!`.
+- **Owned extraction**: `pop!(b)` and `popfirst!(b)` copy the removed column into a freshly
+  owned vector so subsequent slot reuse cannot alias returned data.
+- **Independent copies**: `copy_basis` and `deepcopy` allocate a fresh backing matrix, copy
+  active columns `1:k`, rebuild column views, and reset scratch buffers to `nothing`.
+- **Lazy scratch allocation**: Scratch buffers for `basistransform!` (`(n, maxdim)`),
+  weighted projections (`n`), and device-side coefficient staging are allocated lazily on
+  first use, so non-restarting solvers do not pay a 2× memory cost.
+- **`basistransform!` copy-back**: `basistransform!` computes `U` into scratch and copies
+  columns `1:size(U, 2)` back into `b.data` (no pointer swap, keeping pre-cached views
+  valid) while leaving `length(b)` unchanged.
+- **Thread safety**: `is_threadsafe_basis` returns `true` for CPU `StridedBasis`
+  (concurrent `getindex` reads only) and `false` for device-backed `StridedBasis`
+  (single-task / single-stream).
+
+### CUDA Support & `Float32` Accumulation Note
+
+When `CUDA.jl` (`5, 6`) is loaded, `KrylovKitCUDAExt` marks `CuMatrix` (and wrapped views)
+as device matrices so host coefficient vectors/matrices (`y`, `x`, `U`) are staged through
+lazy device buffers while `mul!` executes on cuBLAS with no CUDA types in `KrylovKit` core.
+
+Note that plain `Float32` / `ComplexF32` cuBLAS `gemv` accumulates in 32-bit precision
+(orthogonality `‖V'V - I‖_F` around `1.4e-4` for `Float32` and `3.8e-4` for `ComplexF32`
+at `n = 10^5, k = 100` under `CGS2`). Callers requiring tighter `Float32` orthogonality on
+GPU should use `Float64` or a custom `project!!` implementation with `Float64` accumulation.
+
+### Benchmark Summary
+
+Prototype benchmarks comparing contiguous strided column storage against
+`OrthonormalBasis` (Julia 1.13.4, OpenBLAS ILP64 on x86_64 Linux; NVIDIA A100-SXM4-40GB with
+CUDA 12.9 for GPU; median speedup `OrthonormalBasis / Strided` across `n` and `k ∈ {10, 30, 100}`):
+
+| Operation | CPU 1-thread (`Vector`, `n ∈ [1e3, 1e5]`) | CPU 12-thread (`Vector`, `n ∈ [1e3, 4e6]`) | GPU A100 (`CuVector`, `n ∈ [1e3, 1e6]`) |
+| :--- | ---: | ---: | ---: |
+| `project!` | 1.09× | 1.83× | 14.84× |
+| `unproject!` | 1.28× | 2.25× | 3.51× |
+| `orth_CGS2` | 1.35× | 1.60× | 9.00× |
+| `orth_MGS2` | 1.02× | 1.14× | 1.01× |
+| `basistransform!` | 3.35× | 1.05× | 43.72× |
+| `rmul_Givens!` | 0.98× | 0.99× | 1.91× |
+| `push_scaled!` | 5.78× | 2.44× | 1.69× |
+
+On end-to-end Arnoldi (`k = 30`, `n = 10^5`, `Float64` sparse matvec), `Strided` reached
+`1.98×` (CPU 1-thread, `45.8 → 24.4 MiB`), `1.94×` (CPU 12-thread, `46.4 → 24.4 MiB`), and
+`6.12×` (GPU A100).
+
 ## API Reference
 
 ```@docs
 AbstractBasisSpec
 OrthonormalBasisSpec
+StridedBasisSpec
+KrylovKit.StridedBasis
 KrylovKit.allocate_basis
 KrylovKit.is_threadsafe_basis
 KrylovKit.truncate!
@@ -185,6 +281,25 @@ KrylovKit.setscaled!
 KrylovKit.pushscaled!
 KrylovKit.pushscaled!!
 KrylovKit.copy_basis
+KrylovKit.flatstorage
+KrylovKit.flatcompatible
+KrylovKit.wrapflat
+KrylovKit.innerweights
+KrylovKit.flatalloc
+Base.popfirst!(::KrylovKit.StridedBasis)
+```
+
+### Internal Helpers
+
+```@docs
 KrylovKit._dropfirst!
 KrylovKit._use_multithreaded_array_kernel
+KrylovKit._is_device_array
+KrylovKit._is_device_matrix
+KrylovKit._is_device_matrix_type
+KrylovKit._is_device_vector
+KrylovKit._ensure_buf!
+KrylovKit._ensure_wbuf!
+KrylovKit._ensure_dhbuf!
+KrylovKit._ensure_dUbuf!
 ```
