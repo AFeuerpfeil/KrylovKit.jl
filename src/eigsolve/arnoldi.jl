@@ -353,7 +353,7 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
     ## FIRST ITERATION: setting up
     numiter = 1
     # initialize arnoldi factorization
-    iter = ArnoldiIterator(A, x₀, alg.orth)
+    iter = ArnoldiIterator(A, x₀, alg.orth; basis = alg.basis, maxdim = krylovdim)
     fact = initialize(iter; verbosity = alg.verbosity)
     numops = 1
     sizehint!(fact, krylovdim)

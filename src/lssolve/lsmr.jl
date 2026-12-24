@@ -30,9 +30,9 @@ function lssolve(operator, b, alg::LSMR, λ_::Real = 0)
     α = norm(v)
     v = scale!!(v, 1 / α)
 
-    V = OrthonormalBasis([v])
     K = alg.krylovdim
-    sizehint!(V, K)
+    V = allocate_basis(alg.basis, v, K)
+    push!(V, v)
     Vv = zeros(T, K) # storage for reorthogonalization
 
     # Scalar variables for the bidiagonalization
@@ -77,14 +77,14 @@ function lssolve(operator, b, alg::LSMR, λ_::Real = 0)
             numops += 1
             # Reorthogonalize v against previous vectors
             if K > 1
-                v, = orthogonalize!!(v, V, view(Vv, 1:min(K, numiter)), alg.orth)
+                v, = orthogonalize!!(v, V, view(Vv, 1:length(V)), alg.orth)
             end
 
             α = norm(v)
             if α > tol
                 v = scale!!(v, 1 / α)
                 # add new vector to subspace at position numiter+1
-                if numiter < K
+                if length(V) < K
                     push!(V, v)
                 else
                     V[mod1(numiter + 1, K)] = v

@@ -5,7 +5,8 @@ function eigsolve(
             krylovdim = alg.krylovdim,
             maxiter = alg.maxiter,
             eager = alg.eager,
-            orth = alg.orth
+            orth = alg.orth,
+            basis = alg.basis
         )
     )
     krylovdim = alg.krylovdim
@@ -16,7 +17,7 @@ function eigsolve(
 
     ## FIRST ITERATION: setting up
     # Initialize Lanczos factorization
-    iter = LanczosIterator(A, x₀, alg.orth)
+    iter = LanczosIterator(A, x₀, alg.orth; basis = alg.basis, maxdim = krylovdim)
     fact = initialize(iter; verbosity = alg.verbosity)
     numops = 1
     numiter = 1

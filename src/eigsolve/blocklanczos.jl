@@ -5,7 +5,8 @@ function eigsolve(
             krylovdim = alg.krylovdim,
             maxiter = alg.maxiter,
             eager = alg.eager,
-            orth = alg.orth
+            orth = alg.orth,
+            basis = alg.basis
         )
     ) where {T}
     maxiter = alg.maxiter
@@ -17,7 +18,7 @@ function eigsolve(
     verbosity = alg.verbosity
 
     bs = length(x₀)
-    iter = BlockLanczosIterator(A, x₀, krylovdim + bs, alg.orth, alg.qr_tol)
+    iter = BlockLanczosIterator(A, x₀, krylovdim + bs, alg.orth, alg.qr_tol; basis = alg.basis)
     fact = initialize(iter; verbosity = verbosity)  # Returns a BlockLanczosFactorization
     numops = bs + 1 # Number of matrix-vector multiplications (for logging)
     numiter = 1
