@@ -1,0 +1,166 @@
+# GPU StridedBasis tests (gated separate environment; run via gpu-test-run on afeuerpfeil-gpu-1).
+# Covers §8, R-MEM4, R-MEM7, R-MEM11, R-NUM2, R-NUM3.
+
+using KrylovKit:
+    StridedBasis, StridedBasisSpec, OrthonormalBasis, OrthonormalBasisSpec,
+    allocate_basis, flatstorage, flatcompatible, wrapflat, copy_basis,
+    is_threadsafe_basis, _is_device_matrix,
+    project!!, unproject!!, rank1update!, basistransform!,
+    truncate!, setscaled!, pushscaled!, pushscaled!!
+
+function _gpu_real_nonsym_complex_eigs(m::Int)
+    B = zeros(Float32, m, m)
+    B[1, 1] = 2.0f0
+    B[1, 2] = -5.0f0
+    B[2, 1] = 5.0f0
+    B[2, 2] = 2.0f0
+    B[3, 3] = 1.5f0
+    B[3, 4] = -3.0f0
+    B[4, 3] = 3.0f0
+    B[4, 4] = 1.5f0
+    for i in 5:m
+        B[i, i] = -Float32(i) / Float32(m)
+    end
+    Q = Matrix(qr(randn(Float32, m, m)).Q)
+    return Q * B * Q'
+end
+
+@testset "KrylovKitCUDAExt device traits & view offsets" begin
+    dM = CUDA.zeros(Float32, 16, 4)
+    @test _is_device_matrix(dM)
+    @test _is_device_matrix(view(dM, 1:8, 1:2))
+    @test _is_device_matrix(reshape(dM, 8, 8))
+    @test _is_device_matrix(adjoint(dM))
+    @test _is_device_matrix(transpose(dM))
+
+    dv = CUDA.randn(Float32, 16)
+    @test flatstorage(dv) === dv
+    @test flatcompatible(dv, CUDA.randn(Float32, 16))
+    @test !flatcompatible(dv, CUDA.randn(Float32, 15))
+
+    b = allocate_basis(StridedBasisSpec(), dv, 6)
+    @test b isa StridedBasis
+    @test !is_threadsafe_basis(b) # R-MEM7: false for device matrices
+    @test length(b) == 0
+
+    # Verify view(CuMatrix, :, j) preserves column offsets on device (OQ-3)
+    cols_h = [randn(Float32, 16) for _ in 1:4]
+    for c in cols_h
+        push!(b, CuArray(c))
+    end
+    for j in 1:4
+        @test Array(b[j]) ≈ cols_h[j]
+    end
+    # Verify mutating column 2 does not alias column 1
+    c2_new = randn(Float32, 16)
+    b[2] = CuArray(c2_new)
+    @test Array(b[1]) ≈ cols_h[1]
+    @test Array(b[2]) ≈ c2_new
+end
+
+@testset "GPU StridedBasis popfirst! (k=5), copy_basis, kernels" begin
+    m = 32
+    cols = [Float32.(1:m) .+ 100.0f0 * j for j in 1:5]
+    b5 = allocate_basis(StridedBasisSpec(), CUDA.zeros(Float32, m), 5)
+    for c in cols
+        push!(b5, CuArray(c))
+    end
+    # Forward column-by-column shift (no overlapping copyto! UB on CUDA — R-MEM4)
+    out1 = popfirst!(b5)
+    @test Array(out1) == cols[1]
+    @test length(b5) == 4
+    for j in 1:4
+        @test Array(b5[j]) == cols[j + 1]
+    end
+    # Owned pop! copy survives mutation
+    out_last = pop!(b5)
+    @test Array(out_last) == cols[5]
+    push!(b5, CUDA.zeros(Float32, m))
+    @test Array(out_last) == cols[5]
+
+    # copy_basis zero-aliasing on device
+    bc = copy_basis(b5)
+    @test bc.data !== b5.data
+    @test bc.buf === nothing && bc.dhbuf === nothing && bc.dUbuf === nothing
+    bc[1] = CUDA.zeros(Float32, m)
+    @test Array(b5[1]) == cols[2]
+
+    # Device kernels with host coefficient arrays (Float32 & ComplexF32)
+    for T in (Float32, ComplexF32)
+        k = 6
+        b = allocate_basis(StridedBasisSpec(), CUDA.zeros(T, m), 8)
+        Qh = Matrix(qr(randn(T, m, k)).Q)
+        for j in 1:k
+            push!(b, CuArray(Qh[:, j]))
+        end
+        xh = randn(T, m)
+        xd = CuArray(xh)
+        yh = fill(T(NaN), k)
+        project!!(yh, b, xd, T(1.5), zero(T))
+        @test yh ≈ T(1.5) * (Qh' * xh) atol = 1.0f-4
+
+        ch = randn(T, k)
+        yd = CuArray(fill(T(NaN), m))
+        unproject!!(yd, b, ch, T(2.0), zero(T))
+        @test Array(yd) ≈ T(2.0) * (Qh * ch) atol = 1.0f-4
+
+        # rank1update! with β == 0 hard-zeroing NaN
+        bn = allocate_basis(StridedBasisSpec(), CUDA.zeros(T, m), k)
+        for _ in 1:k
+            push!(bn, CuArray(fill(T(NaN), m)))
+        end
+        uh = randn(T, m)
+        rank1update!(bn, CuArray(uh), ch, T(0.8), zero(T))
+        @test Array(bn.data[:, 1:k]) ≈ T(0.8) * (uh * ch') atol = 1.0f-4
+
+        # Rectangular basistransform! preserves length(b) == k
+        Uh = Matrix(qr(randn(T, k, 4)).Q)
+        basistransform!(b, Uh)
+        @test length(b) == k
+        @test Array(b.data[:, 1:4]) ≈ Qh * Uh atol = 1.0f-4
+
+        # Givens rmul!
+        cg = real(T)(0.6)
+        sg = T <: Complex ? T(0.48 + 0.64im) : T(0.8)
+        G = LinearAlgebra.Givens{T}(1, 3, cg, sg)
+        b_ref = [Array(b[j]) for j in 1:4]
+        rmul!(b, G)
+        @test Array(b[1]) ≈ cg * b_ref[1] - conj(sg) * b_ref[3] atol = 1.0f-4
+        @test Array(b[3]) ≈ sg * b_ref[1] + cg * b_ref[3] atol = 1.0f-4
+    end
+end
+
+@testset "GPU StridedBasis solvers & mixed-eltype real×complex (R-NUM3)" begin
+    m = 24
+    Ah_sym = randn(Float32, m, m); Ah_sym = (Ah_sym + Ah_sym') / 2
+    Ad_sym = CuArray(Ah_sym)
+    x0h = randn(Float32, m)
+    x0d = CuArray(x0h)
+
+    d_g, v_g, i_g = eigsolve(Ad_sym, x0d, 3, :SR, Lanczos(; krylovdim = 12, maxiter = 30, tol = 1.0f-5, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    d_c, _, _ = eigsolve(Ah_sym, x0h, 3, :SR, Lanczos(; krylovdim = 12, maxiter = 30, tol = 1.0f-5, verbosity = SILENT_LEVEL, basis = OrthonormalBasisSpec()))
+    @test i_g.converged >= 3
+    @test d_g[1:3] ≈ d_c[1:3] atol = 1.0f-3
+
+    # Mixed-eltype real nonsymmetric eigsolve & bieigsolve with complex eigenvalues (R-NUM3)
+    Ah_ns = _gpu_real_nonsym_complex_eigs(m)
+    Ad_ns = CuArray(Ah_ns)
+    w0h = randn(Float32, m)
+    w0d = CuArray(w0h)
+
+    de_g, ve_g, ie_g = eigsolve(Ad_ns, x0d, 4, :LR, Arnoldi(; krylovdim = 16, maxiter = 20, tol = 1.0f-4, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    @test ie_g.converged >= 4
+    @test any(x -> abs(imag(x)) > 1.0f0, de_g[1:4])
+    for (λ, v) in zip(de_g[1:4], ve_g[1:4])
+        vh = Array(v)
+        @test norm(Ah_ns * vh - λ * vh) < 1.0f-2
+    end
+
+    db_g, (vb_g, wb_g), (iv_g, iw_g) = bieigsolve(Ad_ns, x0d, w0d, 4, :LR, BiArnoldi(; krylovdim = 16, maxiter = 20, tol = 1.0f-4, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    @test iv_g.converged >= 4 && iw_g.converged >= 4
+    @test any(x -> abs(imag(x)) > 1.0f0, db_g[1:4])
+    for (λ, v, w) in zip(db_g[1:4], vb_g[1:4], wb_g[1:4])
+        @test norm(Ah_ns * Array(v) - λ * Array(v)) < 1.0f-2
+        @test norm(Ah_ns' * Array(w) - conj(λ) * Array(w)) < 1.0f-2
+    end
+end
