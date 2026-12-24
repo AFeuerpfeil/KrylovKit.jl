@@ -39,6 +39,7 @@ export LanczosIterator, BlockLanczosIterator, ArnoldiIterator, GKLIterator, BiAr
 export CG, GMRES, BiCGStab, Lanczos, BlockLanczos, Arnoldi, GKL, GolubYe, LSMR, BiArnoldi
 export KrylovDefaults, EigSorter
 export RecursiveVec, InnerProductVec, Block
+export AbstractBasisSpec, OrthonormalBasisSpec
 
 # Multithreading
 const _NTHREADS = Ref(1)
@@ -158,6 +159,9 @@ const SILENT_LEVEL = 0
 const WARN_LEVEL = 1
 const STARTSTOP_LEVEL = 2
 const EACHITERATION_LEVEL = 3
+
+# Basis specification types (must be loaded before algorithms.jl / KrylovDefaults)
+include("basisspec.jl")
 
 # Algorithm types
 include("algorithms.jl")

@@ -28,18 +28,124 @@ struct OrthonormalBasis{T} <: Basis{T}
 end
 OrthonormalBasis{T}() where {T} = OrthonormalBasis{T}(Vector{T}(undef, 0))
 
+# Generic Basis{T} fallbacks
+Base.IteratorSize(::Type{<:Basis}) = Base.HasLength()
+Base.IteratorEltype(::Type{<:Basis}) = Base.HasEltype()
+
+Base.eltype(::Type{<:Basis{T}}) where {T} = T
+Base.eltype(b::Basis) = eltype(typeof(b))
+
+Base.firstindex(::Basis) = 1
+Base.lastindex(b::Basis) = length(b)
+Base.first(b::Basis) = b[firstindex(b)]
+Base.last(b::Basis) = b[lastindex(b)]
+
+Base.iterate(b::Basis, i::Int = 1) = i > length(b) ? nothing : (b[i], i + 1)
+Base.sizehint!(b::Basis, ::Int) = b
+
+function Base.:*(b::Basis, x::AbstractVector)
+    y = zerovector(first(b), promote_type(scalartype(x), scalartype(first(b))))
+    return unproject!!(y, b, x)
+end
+
+# Optional I/O-avoidance and copy hooks
+"""
+    truncate!(b::Basis, k::Int) -> b
+
+Shrink basis `b` to its first `k` vectors (`length(b) == k` when `k <= length(b)`).
+Default fallback pops elements from the end until `length(b) <= k`.
+"""
+function truncate!(b::Basis, k::Int)
+    while length(b) > k
+        pop!(b)
+    end
+    return b
+end
+
+"""
+    setscaled!(b::Basis, i::Int, x, α::Number) -> b
+
+Store `α * x` into existing slot `i` of basis `b`, allowing copy-in / out-of-core bases to
+avoid a wasted read-before-write. Default fallback writes back `scale!!(b[i], x, α)`.
+"""
+function setscaled!(b::Basis, i::Int, x, α::Number)
+    b[i] = scale!!(b[i], x, α)
+    return b
+end
+
+"""
+    pushscaled!(b::Basis, r, α::Number) -> b
+
+Append `α * r` to basis `b` without mutating `r`. Default fallback calls
+`push!(b, scale(r, α))`.
+"""
+function pushscaled!(b::Basis, r, α::Number)
+    push!(b, scale(r, α))
+    return b
+end
+
+"""
+    pushscaled!!(b::Basis, r, α::Number) -> b
+
+Append `α * r` to basis `b`, potentially mutating `r`. Default fallback calls
+`push!(b, scale!!(r, α))`.
+"""
+function pushscaled!!(b::Basis, r, α::Number)
+    push!(b, scale!!(r, α))
+    return b
+end
+
+"""
+    _dropfirst!(b::Basis) -> b
+
+Remove the first vector from basis `b` without returning it, allowing preallocated bases
+to shift stored vectors in place without allocating an owned copy.
+Default fallback discards the return value of `popfirst!(b)`.
+"""
+function _dropfirst!(b::Basis)
+    popfirst!(b)
+    return b
+end
+
+"""
+    copy_basis(b::Basis) -> Basis
+
+Return an independent copy of basis `b` whose mutations do not affect `b` and vice versa.
+Default fallback is `deepcopy(b)`.
+"""
+copy_basis(b::Basis) = deepcopy(b)
+
+# Thread-safety and kernel-dispatch traits
+"""
+    is_threadsafe_basis(b::Basis) -> Bool
+    is_threadsafe_basis(::Type{<:Basis}) -> Bool
+
+Return `true` if concurrent `getindex` reads `b[i]` from multiple Julia threads are safe
+(no shared staging buffer, no non-atomic refcount/LRU mutation). Defaults to `false`.
+
+Guarantees **concurrent `getindex` read-safety ONLY** (not concurrent mutation).
+"""
+is_threadsafe_basis(b::Basis) = is_threadsafe_basis(typeof(b))
+is_threadsafe_basis(::Type{<:Basis}) = false
+
+"""
+    _use_multithreaded_array_kernel(b::Basis, y) -> Bool
+
+Two-argument kernel gate checking BOTH the basis `b` and the target vector `y`.
+"""
+function _use_multithreaded_array_kernel(b::Basis, y)
+    return _use_multithreaded_array_kernel(typeof(b), typeof(y))
+end
+_use_multithreaded_array_kernel(::Type{<:Basis}, ::Type) = false
+
+# Note: Base.push!(::Basis{T}, ::Block{T}) is defined in factorizations/blocklanczos.jl
+# because `Block` is not yet defined at this include position.
+
 # Iterator methods for OrthonormalBasis
-Base.IteratorSize(::Type{<:OrthonormalBasis}) = Base.HasLength()
-Base.IteratorEltype(::Type{<:OrthonormalBasis}) = Base.HasEltype()
-
 Base.length(b::OrthonormalBasis) = length(b.basis)
-Base.eltype(b::OrthonormalBasis{T}) where {T} = T
-
-Base.iterate(b::OrthonormalBasis) = Base.iterate(b.basis)
-Base.iterate(b::OrthonormalBasis, state) = Base.iterate(b.basis, state)
 
 Base.getindex(b::OrthonormalBasis, i) = getindex(b.basis, i)
-Base.setindex!(b::OrthonormalBasis, i, q) = setindex!(b.basis, i, q)
+Base.setindex!(b::OrthonormalBasis, q, i) = setindex!(b.basis, q, i)
 Base.firstindex(b::OrthonormalBasis) = firstindex(b.basis)
 Base.lastindex(b::OrthonormalBasis) = lastindex(b.basis)
 
@@ -53,27 +159,38 @@ Base.empty!(b::OrthonormalBasis) = (empty!(b.basis); return b)
 Base.sizehint!(b::OrthonormalBasis, k::Int) = (sizehint!(b.basis, k); return b)
 Base.resize!(b::OrthonormalBasis, k::Int) = (resize!(b.basis, k); return b)
 
-# Multiplication methods with OrthonormalBasis
-function Base.:*(b::OrthonormalBasis, x::AbstractVector)
-    y = zerovector(first(b), promote_type(scalartype(x), scalartype(first(b))))
-    return unproject!!(y, b, x)
+function truncate!(b::OrthonormalBasis, k::Int)
+    length(b) > k && resize!(b.basis, k)
+    return b
+end
+
+"""
+    allocate_basis(spec::AbstractBasisSpec, v::T, maxdim::Int) -> Basis{T}
+
+Allocate an **empty** (`length(b) == 0`) basis capable of storing up to `maxdim` vectors
+of type `T` (same space/shape/device as prototype vector `v`).
+
+Called **after** the first operator application, so `v` already has its final promoted
+vector type (e.g. complex promotion, `RealVec`, or GKL domain vector type `TV`).
+"""
+function allocate_basis(::OrthonormalBasisSpec, v::T, maxdim::Int) where {T}
+    b = OrthonormalBasis{T}()
+    sizehint!(b, maxdim)
+    return b
 end
 
 const BLOCKSIZE = 4096
 
-# helper function to determine if a multithreaded approach should be used
-# this uses functionality beyond VectorInterface, but can be faster
-_use_multithreaded_array_kernel(y) = _use_multithreaded_array_kernel(typeof(y))
-_use_multithreaded_array_kernel(::Type) = false
-function _use_multithreaded_array_kernel(::Type{<:Array{T}}) where {T <: Number}
-    return isbitstype(T) && get_num_threads() > 1
-end
-function _use_multithreaded_array_kernel(::Type{<:OrthonormalBasis{T}}) where {T}
-    return _use_multithreaded_array_kernel(T)
+is_threadsafe_basis(::Type{<:OrthonormalBasis}) = true
+
+function _use_multithreaded_array_kernel(
+        ::Type{<:OrthonormalBasis{T}}, ::Type{Y}
+    ) where {T <: Array{<:Number}, Y <: Array{<:Number}}
+    return isbitstype(eltype(T)) && isbitstype(eltype(Y)) && get_num_threads() > 1
 end
 
 """
-    project!!(y::AbstractVector, b::OrthonormalBasis, x,
+    project!!(y::AbstractVector, b::Basis, x,
         [α::Number = 1, β::Number = 0, r = Base.OneTo(length(b))])
 
 For a given orthonormal basis `b`, compute the expansion coefficients `y` resulting from
@@ -86,12 +203,12 @@ projecting the vector `x` onto the subspace spanned by `b`; more specifically th
 for all ``j ∈ r``.
 """
 function project!!(
-        y::AbstractVector, b::OrthonormalBasis, x,
+        y::AbstractVector, b::Basis, x,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
     )
     # no specialized routine for IndexLinear x because reduction dimension is large dimension
     length(y) == length(r) || throw(DimensionMismatch())
-    if get_num_threads() > 1
+    if is_threadsafe_basis(b) && get_num_threads() > 1
         @sync for J in splitrange(1:length(r), get_num_threads())
             Threads.@spawn for j in $J
                 @inbounds begin
@@ -118,7 +235,7 @@ function project!!(
 end
 
 """
-    unproject!!(y, b::OrthonormalBasis, x::AbstractVector,
+    unproject!!(y, b::Basis, x::AbstractVector,
         [α::Number = 1, β::Number = 0, r = Base.OneTo(length(b))])
 
 For a given orthonormal basis `b`, reconstruct the vector-like object `y` that is defined by
@@ -130,10 +247,10 @@ this computes
 ```
 """
 function unproject!!(
-        y, b::OrthonormalBasis, x::AbstractVector,
+        y, b::Basis, x::AbstractVector,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
     )
-    if _use_multithreaded_array_kernel(y)
+    if _use_multithreaded_array_kernel(b, y)
         return unproject_linear_multithreaded!(y, b, x, α, β, r)
     end
     # general case: using only vector operations, i.e. axpy! (similar to BLAS level 1)
@@ -149,7 +266,7 @@ function unproject!!(
     return y
 end
 function unproject_linear_multithreaded!(
-        y::AbstractArray, b::OrthonormalBasis{<:AbstractArray}, x::AbstractVector,
+        y::AbstractArray, b::OrthonormalBasis{<:Array}, x::AbstractVector,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
     )
     # multi-threaded implementation, similar to BLAS level 2 matrix vector multiplication
@@ -162,7 +279,7 @@ function unproject_linear_multithreaded!(
     if n == 0
         return β == 1 ? y : β == 0 ? zerovector!(y) : scale!(y, β)
     end
-    let m = m, n = n, y = y, x = x, b = b, blocksize = prevpow(2, div(BLOCKSIZE, n))
+    let m = m, n = n, y = y, x = x, b = b, blocksize = prevpow(2, max(1, div(BLOCKSIZE, n)))
         @sync for II in splitrange(1:blocksize:m, get_num_threads())
             Threads.@spawn for I in $II
                 unproject_linear_kernel!(y, b, x, I:min(I + blocksize - 1, m), α, β, r)
@@ -172,7 +289,7 @@ function unproject_linear_multithreaded!(
     return y
 end
 function unproject_linear_kernel!(
-        y::AbstractArray, b::OrthonormalBasis{<:AbstractArray}, x::AbstractVector,
+        y::AbstractArray, b::OrthonormalBasis{<:Array}, x::AbstractVector,
         I, α::Number, β::Number, r
     )
     return @inbounds begin
@@ -196,7 +313,7 @@ function unproject_linear_kernel!(
 end
 
 """
-    rank1update!(b::OrthonormalBasis, y, x::AbstractVector,
+    rank1update!(b::Basis, y, x::AbstractVector,
         [α::Number = 1, β::Number = 1, r = Base.OneTo(length(b))])
 
 Perform a rank 1 update of a basis `b`, i.e. update the basis vectors as
@@ -208,10 +325,10 @@ Perform a rank 1 update of a basis `b`, i.e. update the basis vectors as
 It is the user's responsibility to make sure that the result is still an orthonormal basis.
 """
 @fastmath function rank1update!(
-        b::OrthonormalBasis, y, x::AbstractVector,
+        b::Basis, y, x::AbstractVector,
         α::Number = true, β::Number = true, r = Base.OneTo(length(b))
     )
-    if _use_multithreaded_array_kernel(y)
+    if _use_multithreaded_array_kernel(b, y)
         return rank1update_linear_multithreaded!(b, y, x, α, β, r)
     end
     # general case: using only vector operations, i.e. axpy! (similar to BLAS level 1)
@@ -228,7 +345,7 @@ It is the user's responsibility to make sure that the result is still an orthono
     return b
 end
 @fastmath function rank1update_linear_multithreaded!(
-        b::OrthonormalBasis{<:AbstractArray}, y::AbstractArray, x::AbstractVector,
+        b::OrthonormalBasis{<:Array}, y::AbstractArray, x::AbstractVector,
         α::Number, β::Number, r
     )
     # multi-threaded implementation, similar to BLAS level 2 matrix vector multiplication
@@ -241,7 +358,7 @@ end
     if n == 0
         return b
     end
-    let m = m, n = n, y = y, x = x, b = b, blocksize = prevpow(2, div(BLOCKSIZE, n))
+    let m = m, n = n, y = y, x = x, b = b, blocksize = prevpow(2, max(1, div(BLOCKSIZE, n)))
         @sync for II in splitrange(1:blocksize:m, get_num_threads())
             Threads.@spawn for I in $II
                 @inbounds begin
@@ -275,7 +392,7 @@ end
 end
 
 """
-    basistransform!(b::OrthonormalBasis, U::AbstractMatrix)
+    basistransform!(b::Basis, U::AbstractMatrix)
 
 Transform the orthonormal basis `b` by the matrix `U`. For `b` an orthonormal basis,
 the matrix `U` should be real orthogonal or complex unitary; it is up to the user to ensure
@@ -287,16 +404,21 @@ this condition is satisfied. The new basis vectors are given by
 
 and are stored in `b`, so the old basis vectors are thrown away. Note that, by definition,
 the subspace spanned by these basis vectors is exactly the same.
+
+Supports rectangular `U` of size `(m, n)` with `m == length(b)` and `n <= m`, and leaves
+`length(b) == m` unchanged (slots `n+1:m` may hold stale data until overwritten before
+shrinking).
 """
-function basistransform!(b::OrthonormalBasis{T}, U::AbstractMatrix) where {T} # U should be unitary or isometric
-    if _use_multithreaded_array_kernel(b)
-        return basistransform_linear_multithreaded!(b, U)
-    end
+function basistransform!(b::Basis{T}, U::AbstractMatrix) where {T} # U should be unitary or isometric
     m, n = size(U)
     m == length(b) || throw(DimensionMismatch())
+    n == 0 && return b
+    if _use_multithreaded_array_kernel(typeof(b), T)
+        return basistransform_linear_multithreaded!(b, U)
+    end
 
     let b2 = [zerovector(b[1]) for j in 1:n]
-        if get_num_threads() > 1
+        if is_threadsafe_basis(b) && get_num_threads() > 1
             @sync for J in splitrange(1:n, get_num_threads())
                 Threads.@spawn for j in $J
                     b2[j] = scale!!(b2[j], b[1], U[1, j])
@@ -321,13 +443,13 @@ function basistransform!(b::OrthonormalBasis{T}, U::AbstractMatrix) where {T} # 
 end
 
 function basistransform_linear_multithreaded!(
-        b::OrthonormalBasis{<:AbstractArray}, U::AbstractMatrix
+        b::OrthonormalBasis{<:Array}, U::AbstractMatrix
     ) # U should be unitary or isometric
     m, n = size(U)
     m == length(b) || throw(DimensionMismatch())
     K = length(b[1])
 
-    blocksize = prevpow(2, div(BLOCKSIZE, m))
+    blocksize = prevpow(2, max(1, div(BLOCKSIZE, m)))
     let b2 = [similar(b[1]) for j in 1:n], K = K, m = m, n = n
         @sync for II in splitrange(1:blocksize:K, get_num_threads())
             Threads.@spawn for I in $II
@@ -366,24 +488,24 @@ end
 #     return b
 # end
 
-# Orthogonalization of a vector against a given OrthonormalBasis
+# Orthogonalization of a vector against a given Basis
 orthogonalize(v, args...) = orthogonalize!!(scale(v, true), args...)
 
-function orthogonalize!!(v::T, b::OrthonormalBasis{T}, alg::Orthogonalizer) where {T}
+function orthogonalize!!(v::T, b::Basis{T}, alg::Orthogonalizer) where {T}
     S = promote_type(scalartype(v), scalartype(T))
     c = Vector{S}(undef, length(b))
     return orthogonalize!!(v, b, c, alg)
 end
 
 function orthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, ::ClassicalGramSchmidt
+        v::T, b::Basis{T}, x::AbstractVector, ::ClassicalGramSchmidt
     ) where {T}
     x = project!!(x, b, v)
     v = unproject!!(v, b, x, -1, 1)
     return (v, x)
 end
 function reorthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, ::ClassicalGramSchmidt
+        v::T, b::Basis{T}, x::AbstractVector, ::ClassicalGramSchmidt
     ) where {T}
     s = similar(x) ## EXTRA ALLOCATION
     s = project!!(s, b, v)
@@ -392,13 +514,13 @@ function reorthogonalize!!(
     return (v, x)
 end
 function orthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, ::ClassicalGramSchmidt2
+        v::T, b::Basis{T}, x::AbstractVector, ::ClassicalGramSchmidt2
     ) where {T}
     (v, x) = orthogonalize!!(v, b, x, ClassicalGramSchmidt())
     return reorthogonalize!!(v, b, x, ClassicalGramSchmidt())
 end
 function orthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, alg::ClassicalGramSchmidtIR
+        v::T, b::Basis{T}, x::AbstractVector, alg::ClassicalGramSchmidtIR
     ) where {T}
     nold = norm(v)
     (v, x) = orthogonalize!!(v, b, x, ClassicalGramSchmidt())
@@ -412,7 +534,7 @@ function orthogonalize!!(
 end
 
 function orthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, ::ModifiedGramSchmidt
+        v::T, b::Basis{T}, x::AbstractVector, ::ModifiedGramSchmidt
     ) where {T}
     for (i, q) in enumerate(b)
         s = inner(q, v)
@@ -422,7 +544,7 @@ function orthogonalize!!(
     return (v, x)
 end
 function reorthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, ::ModifiedGramSchmidt
+        v::T, b::Basis{T}, x::AbstractVector, ::ModifiedGramSchmidt
     ) where {T}
     for (i, q) in enumerate(b)
         s = inner(q, v)
@@ -432,13 +554,13 @@ function reorthogonalize!!(
     return (v, x)
 end
 function orthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, ::ModifiedGramSchmidt2
+        v::T, b::Basis{T}, x::AbstractVector, ::ModifiedGramSchmidt2
     ) where {T}
     (v, x) = orthogonalize!!(v, b, x, ModifiedGramSchmidt())
     return reorthogonalize!!(v, b, x, ModifiedGramSchmidt())
 end
 function orthogonalize!!(
-        v::T, b::OrthonormalBasis{T}, x::AbstractVector, alg::ModifiedGramSchmidtIR
+        v::T, b::Basis{T}, x::AbstractVector, alg::ModifiedGramSchmidtIR
     ) where {T}
     nold = norm(v)
     (v, x) = orthogonalize!!(v, b, x, ModifiedGramSchmidt())
@@ -489,8 +611,8 @@ function _orthogonalize!!(
 end
 
 """
-    orthogonalize(v, b::OrthonormalBasis, [x::AbstractVector,] alg::Orthogonalizer]) -> w, x
-    orthogonalize!!(v, b::OrthonormalBasis, [x::AbstractVector,] alg::Orthogonalizer]) -> w, x
+    orthogonalize(v, b::Basis, [x::AbstractVector,] alg::Orthogonalizer) -> w, x
+    orthogonalize!!(v, b::Basis, [x::AbstractVector,] alg::Orthogonalizer) -> w, x
 
     orthogonalize(v, q, algorithm::Orthogonalizer]) -> w, s
     orthogonalize!!(v, q, algorithm::Orthogonalizer]) -> w, s
@@ -527,8 +649,8 @@ function orthonormalize!!(v, args...)
 end
 
 """
-    orthonormalize(v, b::OrthonormalBasis, [x::AbstractVector,] alg::Orthogonalizer]) -> w, β, x
-    orthonormalize!!(v, b::OrthonormalBasis, [x::AbstractVector,] alg::Orthogonalizer]) -> w, β, x
+    orthonormalize(v, b::Basis, [x::AbstractVector,] alg::Orthogonalizer) -> w, β, x
+    orthonormalize!!(v, b::Basis, [x::AbstractVector,] alg::Orthogonalizer) -> w, β, x
 
     orthonormalize(v, q, algorithm::Orthogonalizer]) -> w, β, s
     orthonormalize!!(v, q, algorithm::Orthogonalizer]) -> w, β, s
