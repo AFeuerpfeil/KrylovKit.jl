@@ -1,7 +1,11 @@
-mutable struct BiArnoldiFactorization{T, S} <: KrylovFactorization{T, S}
-    VH::ArnoldiFactorization{T, S}
-    WK::ArnoldiFactorization{T, S}
+mutable struct BiArnoldiFactorization{T, S, VB <: Basis{T}} <: KrylovFactorization{T, S}
+    VH::ArnoldiFactorization{T, S, VB}
+    WK::ArnoldiFactorization{T, S, VB}
 end
+
+copy_factorization(state::BiArnoldiFactorization) = BiArnoldiFactorization(
+    copy_factorization(state.VH), copy_factorization(state.WK)
+)
 
 Base.length(F::BiArnoldiFactorization) = length(F.VH)
 Base.sizehint!(F::BiArnoldiFactorization, n) = begin
@@ -22,17 +26,27 @@ struct BiArnoldiIterator{I1 <: ArnoldiIterator, I2 <: ArnoldiIterator}
     iterVH::I1
     iterWK::I2
     function BiArnoldiIterator(
-            f::F, v₀, w₀, orth1::Orthogonalizer, orth2::Orthogonalizer
+            f::F, v₀, w₀, orth1::Orthogonalizer, orth2::Orthogonalizer;
+            basis::AbstractBasisSpec = KrylovDefaults.basis,
+            maxdim::Int = KrylovDefaults.krylovdim[]
         ) where {F}
-        iterVH = ArnoldiIterator(Base.Fix1(apply_normal, f), v₀, orth1)
-        iterWK = ArnoldiIterator(Base.Fix1(apply_adjoint, f), w₀, orth2)
+        iterVH = ArnoldiIterator(
+            Base.Fix1(apply_normal, f), v₀, orth1; basis = basis, maxdim = maxdim
+        )
+        iterWK = ArnoldiIterator(
+            Base.Fix1(apply_adjoint, f), w₀, orth2; basis = basis, maxdim = maxdim
+        )
         I1 = typeof(iterVH)
         I2 = typeof(iterWK)
         return new{I1, I2}(iterVH, iterWK)
     end
 end
-function BiArnoldiIterator(f, v₀, w₀ = v₀, orth = KrylovDefaults.orth)
-    return BiArnoldiIterator(f, v₀, w₀, orth, orth)
+function BiArnoldiIterator(
+        f, v₀, w₀ = v₀, orth = KrylovDefaults.orth;
+        basis::AbstractBasisSpec = KrylovDefaults.basis,
+        maxdim::Int = KrylovDefaults.krylovdim[]
+    )
+    return BiArnoldiIterator(f, v₀, w₀, orth, orth; basis = basis, maxdim = maxdim)
 end
 
 Base.IteratorSize(::Type{<:BiArnoldiIterator}) = Base.SizeUnknown()
@@ -44,10 +58,10 @@ function Base.iterate(iter::BiArnoldiIterator)
 end
 function Base.iterate(iter::BiArnoldiIterator, state)
     nr = normres(state)
-    if minimum(nr) < eps(typeof(nr))
+    if minimum(nr) < eps(typeof(minimum(nr)))
         return nothing
     else
-        state = expand!(iter, deepcopy(state))
+        state = expand!(iter, copy_factorization(state))
         return state, state
     end
 end
