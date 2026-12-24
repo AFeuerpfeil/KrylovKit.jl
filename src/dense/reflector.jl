@@ -140,7 +140,7 @@ function LinearAlgebra.rmul!(A::AbstractMatrix, H::Householder, rows = axes(A, 1
     end
     return A
 end
-function LinearAlgebra.rmul!(b::OrthonormalBasis, H::Householder)
+function LinearAlgebra.rmul!(b::Basis, H::Householder)
     v = H.v
     r = H.r
     β = H.β
