@@ -39,9 +39,9 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     numiter = 0
     numops = 1 # operator has been applied once to determine T and r
 
-    iter = ArnoldiIterator(operator, r, alg.orth)
+    iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
     fact = initialize(iter; verbosity = SILENT_LEVEL)
-    sizehint!(fact, alg.krylovdim)
+    sizehint!(fact, alg.krylovdim + 1)
     numops += 1 # start applies operator once
     y[1] = β
     y[2] = zero(T)
@@ -98,9 +98,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
 
         # Update x
         V = basis(fact)
-        @inbounds for i in 1:k
-            x = add!!(x, V[i], y[i])
-        end
+        x = unproject!!(x, V, view(y, 1:k), 1, 1)
 
         kept = 0 # length of the factorization kept by a deflated restart
         if β > tol && numiter < maxiter
@@ -146,7 +144,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
 
         if kept == 0
             # Restart Arnoldi factorization with new r
-            iter = ArnoldiIterator(operator, r, alg.orth)
+            iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
             fact = initialize!(iter, fact; verbosity = SILENT_LEVEL)
             numops += 1 # initialize! applies operator once
             y[1] = β

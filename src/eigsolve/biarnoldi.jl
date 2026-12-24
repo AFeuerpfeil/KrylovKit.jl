@@ -124,11 +124,12 @@ function bieigsolve(
         eager::Bool = false,
         tol::Real = KrylovDefaults.tol[],
         orth::Orthogonalizer = KrylovDefaults.orth,
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        basis::AbstractBasisSpec = KrylovDefaults.basis
     )
     return bieigsolve(
         f, v₀, w₀, howmany, which,
-        BiArnoldi(; orth, krylovdim, maxiter, tol, eager, verbosity)
+        BiArnoldi(; orth, krylovdim, maxiter, tol, eager, verbosity, basis)
     )
 end
 
@@ -204,7 +205,7 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
     ## FIRST ITERATION: setting up
     numiter = 1
     # initialize arnoldi factorization
-    iter = BiArnoldiIterator(f, v₀, w₀, alg.orth)
+    iter = BiArnoldiIterator(f, v₀, w₀, alg.orth; basis = alg.basis, maxdim = krylovdim)
     fact = initialize(iter; verbosity = alg.verbosity)
     numops = 1
     sizehint!(fact, krylovdim)
@@ -278,10 +279,8 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
             # Step 2 - 3 - Correct H, K and the residuals using the oblique projection
             # Compute the projections Wᴴ * residual(V) and Vᴴ * residual(W)
             V, W = basis(fact)
-            @inbounds for i in 1:L
-                Wᴴv[i] = inner(W[i], rV)
-                Vᴴw[i] = inner(V[i], rW)
-            end
+            project!!(Wᴴv, W, rV)
+            project!!(Vᴴw, V, rW)
 
             luM = lu(M)
             M⁻¹Wᴴv = luM \ Wᴴv
@@ -289,10 +288,8 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
             add!(view(H, :, L), M⁻¹Wᴴv, βv) # H̃ = H + (M \ (W' * v)) * h'
             add!(view(K, :, L), M⁻ᴴVᴴw, βw) # K̃ = K + (M' \ (V' * w)) * k'
 
-            @inbounds for i in 1:L
-                rV = add!!(rV, V[i], -M⁻¹Wᴴv[i]) # ṽℓ₊₁
-                rW = add!!(rW, W[i], -M⁻ᴴVᴴw[i]) # w̃ℓ₊₁
-            end
+            rV = unproject!!(rV, V, M⁻¹Wᴴv, -1, 1) # ṽℓ₊₁
+            rW = unproject!!(rW, W, M⁻ᴴVᴴw, -1, 1) # w̃ℓ₊₁
 
             βrV = norm(rV) # || ṽℓ₊₁ ||
             βrW = norm(rW) # || w̃ℓ₊₁ ||
@@ -347,11 +344,14 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
             V, W = basis(fact)
 
             # update M with the new basis vectors
+            v_new = V[L + 1]
+            w_new = W[L + 1]
+            project!!(view(MM, 1:L, L + 1), W, v_new, true, false, Base.OneTo(L))
+            # Keep manual loop for exact bit-identity (avoids zdotc FMA pairing diffs under conj!(project!!(...)))
             @inbounds for i in 1:L
-                MM[i, L + 1] = inner(W[i], V[L + 1])
-                MM[L + 1, i] = inner(W[L + 1], V[i])
+                MM[L + 1, i] = inner(w_new, V[i])
             end
-            MM[L + 1, L + 1] = inner(W[L + 1], V[L + 1])
+            MM[L + 1, L + 1] = inner(w_new, v_new)
 
             numops += 2
         else # shrink
@@ -402,10 +402,8 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
             # Let's also recylce the Wᴴv and Vᴴw storage, which we don't need anymore
             QVQᴴv = mul!(Wᴴv, view(Q, :, 1:keep), VQᴴv)
             ZWZᴴw = mul!(Vᴴw, view(Z, :, 1:keep), WZᴴw)
-            @inbounds for i in 1:L
-                rV = add!!(rV, V[i], -QVQᴴv[i]) # v̂ = ṽℓ₊₁ - V * Qₖ * VQᴴv
-                rW = add!!(rW, W[i], -ZWZᴴw[i]) # ŵ = w̃ℓ₊₁ - W * Zₖ * WZᴴw
-            end
+            rV = unproject!!(rV, V, QVQᴴv, -1, 1) # v̂ = ṽℓ₊₁ - V * Qₖ * VQᴴv
+            rW = unproject!!(rW, W, ZWZᴴw, -1, 1) # ŵ = w̃ℓ₊₁ - W * Zₖ * WZᴴw
 
             # normalize the new residuals and absorb norm in h and k
             βrV = norm(rV)
