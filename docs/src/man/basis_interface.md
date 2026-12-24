@@ -374,7 +374,7 @@ These optional hooks eliminate wasted read-before-write or temporary allocations
 | :--- | :--- | :--- | :--- |
 | `truncate!` | `truncate!(b::Basis, k::Int) -> b` | `while length(b) > k; pop!(b); end; return b` *(Note: for `OrthonormalBasis`, `resize!(b.basis, k)` is even cheaper; check exact buffer reuse!)* | `lanczos.jl:229-231,278-281`, `arnoldi.jl:182-184,224-227`, `gkl.jl:221-223,276-281`, `eigsolve/blocklanczos.jl:100-103` |
 | `setscaled!` | `setscaled!(b::Basis{T}, i::Int, x, α::Number) -> b` | `b[i] = scale!!(b[i], x, α); return b` | `lanczos.jl:235`, `arnoldi.jl:187`, `gkl.jl:228` *(fixes missing write-back!)* |
-| `pushscaled!` | `pushscaled!(b::Basis{T}, r, α::Number) -> b` | `push!(b, scale!!(r, α)); return b` (for `lanczos`/`gkl`/`gmres`) — or `push!(b, scale(r, α))` when `r` must not be aliased (`arnoldi.jl:209`). Add `outplace::Val{B}` or document `pushscaled!(b, r, α)` borrows `r` read-only and copies scaled result into a new slot; `pushscaled!!(b, r, α)` may mutate `r`. | `arnoldi.jl:209`, `gmres.jl:113,240`, `lanczos.jl:257`, `gkl.jl:254` |
+| `pushscaled!` | `pushscaled!(b::Basis{T}, r, α::Number) -> b` | `push!(b, scale!!(r, α)); return b` (for `lanczos`/`gkl`/`gmres`, and `arnoldi` since 0.10.7 via `pushscaled!!`) — or `push!(b, scale(r, α))` when `r` must not be aliased (`pushscaled!`; no remaining internal call site after 0.10.7). Add `outplace::Val{B}` or document `pushscaled!(b, r, α)` borrows `r` read-only and copies scaled result into a new slot; `pushscaled!!(b, r, α)` may mutate `r`. | `arnoldi.jl:209`, `gmres.jl:113,240`, `lanczos.jl:257`, `gkl.jl:254` |
 | `copy_basis` | `copy_basis(b::Basis) -> Basis` | `deepcopy(b)` *(explicit override required for `StridedBasis` — R-MEM2: fresh `flatalloc`, copy cols `1:k`, rebuild `colvecs`, share `proto`/`weights`, set scratch buffers to `nothing`; same semantics in `Base.deepcopy_internal`)* | Called via `copy_factorization(state)` inside `Base.iterate` of `ArnoldiIterator` (`arnoldi.jl:130`), `LanczosIterator` (`lanczos.jl:167`), `GKLIterator` (`gkl.jl:178`), and `BiArnoldiIterator` (`biarnoldi.jl:50`). See **B-4** below and §7 item 7. |
 
 > **`copy_factorization(state)` contract (B-4)**: S1 defines `copy_basis(b::Basis) = deepcopy(b)`. S3 adds `copy_factorization(state)` methods for all 4 iterator factorizations and changes `Base.iterate` in `ArnoldiIterator` (`arnoldi.jl:130`), `LanczosIterator` (`lanczos.jl:167`), `GKLIterator` (`gkl.jl:178`), and `BiArnoldiIterator` (`biarnoldi.jl:50`) from `expand!(iter, deepcopy(state))` to `expand!(iter, copy_factorization(state))`:
@@ -386,8 +386,8 @@ These optional hooks eliminate wasted read-before-write or temporary allocations
 > For `OrthonormalBasis`, `copy_basis(b) = deepcopy(b)` keeps `Base.iterate` behavior bit-identical (and `scale(state.r, One())` / `deepcopy(state.r)` must be verified to preserve exact vector type for `RealVec`/`Tuple`/`MinimalVec` — use `deepcopy(state.r)` if `scale(r, One())` ever drops aliasing or changes type). Note: `BlockLanczosIterator` has no `Base.iterate` method.
 
 > **`pushscaled!` vs `pushscaled!!` distinction**:
-> - `pushscaled!(b, r, α)` does **NOT** mutate `r` (used at `arnoldi.jl:209` where `r` is the live residual and `scale(r, 1/β)` was used).
-> - `pushscaled!!(b, r, α)` **MAY** mutate `r` (used at `lanczos.jl:257`, `gkl.jl:254`, `gmres.jl:113,240` where `scale!!(r, 1/β)` was used).
+> - `pushscaled!(b, r, α)` does **NOT** mutate `r` (originally used at `arnoldi.jl:209` with `scale(r, 1/β)`; since 0.10.7 Arnoldi `expand!` uses `pushscaled!!`, matching Lanczos/GKL).
+> - `pushscaled!!(b, r, α)` **MAY** mutate `r` (used at `lanczos.jl:257`, `gkl.jl:254`, `arnoldi.jl` `expand!` (0.10.7), and `gmres.jl:113,240` where `scale!!(r, 1/β)` was used). On `OrthonormalBasis` the pushed vector is `r` itself, scaled in place and aliased to `V[k]`; callers must not retain `residual(fact)` across `expand!`.
 > - On `StridedBasis` and `MmapBasis`, **both** avoid allocating a temporary vector by writing `α * r` straight into the next column/slot!
 
 ### 4.5 Thread-Safety & Kernel Dispatch Traits
@@ -462,13 +462,13 @@ mutable struct StridedBasis{
     buf::Union{Nothing, M}         # lazy device-homogeneous (n, maxdim) scratch for `basistransform!` via `_ensure_buf!(b)`
     dhbuf::Union{Nothing, B}       # lazy device-side length-`maxdim` staging buffer (CPU host `y`/`x` -> device `gemv`), or `nothing` on CPU
     dUbuf::Union{Nothing, M}       # lazy device-side `(maxdim, maxdim)` staging buffer (CPU host `U` -> device `gemm`), or `nothing` on CPU
-    huBuf::Union{Nothing, Matrix{S}} # (0.10.7) lazy HOST `(maxdim, maxdim)` staging matrix for converting/densifying non-`Matrix{S}` host `U` before upload
+    hUbuf::Union{Nothing, Matrix{S}} # (0.10.7) lazy HOST `(maxdim, maxdim)` staging matrix for converting/densifying non-`Matrix{S}` host `U` before upload
 end
 ```
 
 **Struct field, device-homogeneity & type-stability justification (B-3, R-MEM1, R-MEM5, R-MEM6)**:
 - **`colvecs::Vector{T}` (R-MEM1)**: Pre-allocated **once** in `allocate_basis` (length `maxdim`), holding one wrapped vector per column (`wrapflat(proto, view(data, :, j))`). `getindex(b, i)` simply returns `b.colvecs[i]` — **zero per-call allocation and zero finalizer churn**! Rebuilt in `copy_basis` / `Base.deepcopy_internal`.
-- **Device-homogeneous model (R-MEM6)**: `data`, `buf`, `wbuf`, `dhbuf`, and `dUbuf` ALL reside on the **same device**. Only `hbuf::H` lives on the host (for CPU-facing coefficient vectors returned or passed by KrylovKit). `dUbuf` is typed `Union{Nothing, M}` (same matrix type `M` as `data`).
+- **Device-homogeneous model (R-MEM6)**: `data`, `buf`, `wbuf`, `dhbuf`, and `dUbuf` ALL reside on the **same device**. Only `hbuf::H` (for CPU-facing coefficient vectors returned or passed by KrylovKit) and the lazy `hUbuf::Union{Nothing, Matrix{S}}` (0.10.7; host staging for non-`Matrix{S}` host `U` in `basistransform!`) live on the host. `dUbuf` is typed `Union{Nothing, M}` (same matrix type `M` as `data`).
 - **`buf::Union{Nothing, M}` with `_ensure_buf!(b)::M`** (chosen over `#undef`): avoids uninitialized-field segfaults/checks and keeps `Union{Nothing, M}` small-union optimized in Julia (2-type union, zero boxing). Non-restarting solvers (`LanczosIterator`, `LSMR`) never allocate the second `(n, maxdim)` matrix.
 - **`wbuf::Union{Nothing, B}`** (separate from `hbuf`): weighted projection computes `wx .= b.weights .* flatstorage(x)`, which has length `n` (vector dimension), **not** `maxdim`! `hbuf` remains strictly length `maxdim`. Lazily allocated via `_ensure_wbuf!(b)` only when `b.weights !== nothing`.
 - **`weights::W` (R-MEM5, NB)**: Dense length-`n` real vector (`eltype <: Real`, typically `real(S)`); gap entries may be `0.0`. Kept as the normative `StridedBasis` contract (downstream `MPSKit` `HostStagedBasis`/`GPUKrylovVec` uses its own RLE `_KrylovBlockWeights` inside custom kernels). Zero-initialize padding in `data` when needed so `0.0 * NaN` cannot poison projections.
@@ -611,7 +611,7 @@ end
 **Ownership, copying & lifetime invariants (R-MEM1, R-MEM2, R-MEM4)**:
 1. **`getindex(b, i)`** returns the pre-cached `b.colvecs[i]` (built once in `allocate_basis` via `wrapflat(b.proto, view(b.data, :, j))`). On CPU this is a **zero-offset `Array{S,N}`** (or `Vector{S}`) aliasing column `j` (safe with `TensorKit`'s `StridedSubblocks`, zero per-`getindex` alloc/finalizer, valid while `b` is live and slot `j` is not mutated or shifted by `popfirst!`). On GPU this is an offset `CuVector` view (`GPUArrays.derive`).
 2. **`pop!(b)` MUST copy out** into a freshly owned vector (`copy` of column `b.k` wrapped in a fresh independent buffer matching `b.proto`, **not** aliasing `b.data`).
-3. **`copy_basis(::StridedBasis)` & `Base.deepcopy_internal(::StridedBasis, ::IdDict)` (R-MEM2)**: explicit implementations that allocate a fresh `flatalloc(b.proto, b.maxdim)`, `copyto!` columns `1:b.k`, rebuild `colvecs` against the fresh matrix, share immutable `proto`/`weights`, and reset scratch buffers (`buf`, `wbuf`, `dhbuf`, `dUbuf`) to `nothing`. Tests must assert zero aliasing between original and copy.
+3. **`copy_basis(::StridedBasis)` & `Base.deepcopy_internal(::StridedBasis, ::IdDict)` (R-MEM2)**: explicit implementations that allocate a fresh `flatalloc(b.proto, b.maxdim)`, `copyto!` columns `1:b.k`, rebuild `colvecs` against the fresh matrix, share immutable `proto`/`weights`, and reset scratch buffers (`buf`, `wbuf`, `dhbuf`, `dUbuf`, `hUbuf`) to `nothing`. Tests must assert zero aliasing between original and copy.
 4. **Returned solver vectors MUST NOT pin `b.data`**: `eigsolve` / `schursolve` / `svdsolve` / `linsolve` build eigenvectors/solutions via `B * v` (which allocates fresh vectors via `zerovector(first(b), ...)`) or `scale(r, ...)` — never return raw `b[i]` aliases that would pin an `(n × maxdim)` matrix alive after the solve returns.
 5. **`push!` / `setindex!` guard**: Check `flatcompatible(b.proto, v)` (under `@boundscheck` or always for `TensorMap` spaces) so mismatched vectors fail loudly with `DimensionMismatch`/`ArgumentError` instead of silently corrupting column memory.
 6. **Strong GC lifetime**: Zero-offset views in `b.colvecs` are valid strictly while `b` (and thus `b.data`) remains live (never return a wrapped column from `pop!` or from a solver, and never pin a finalizer-bearing object through a finalizer closure). For mmap-backed matrices, use `MPSKit`'s refcounted `wrap_mapping` (`storage.jl:195-200`).
@@ -1028,10 +1028,13 @@ Behaviour notes for users and downstream basis implementers:
   still throw `BoundsError` per §4.1. Size `maxdim` per the capacity table in §3.3
   (e.g. `krylovdim + 1` for `GMRES`, `maxdim ≥ 1 + number of expand! steps` for `GKLIterator`).
 - **Precision-lowering `U` eltypes take the generic fallback.** In
-  `basistransform!(b::StridedBasis{<:Any,S}, U)`, a `U` whose eltype does not promote to `S`
+  `basistransform!(b::StridedBasis{<:Any,S}, U)`, a `U` with `promote_type(S, eltype(U)) !== S`
   (e.g. a `Float64` `U` on a `Float32`/`ComplexF32` basis) is routed through the generic
-  `Basis{T}` fallback, which requires `flatcompatible` column vectors. Promotable mixed
-  eltypes (e.g. real `U` on a complex basis) stay on the BLAS-3 fast path.
+  fallback, which builds `promote_type`-typed vectors and writes them back via `setindex!`;
+  this throws an `ArgumentError` whenever the promoted vector is not `flatcompatible` with the
+  basis prototype (e.g. `Vector{Float64}` into a `Float32` `StridedBasis`). Promotable mixed
+  eltypes (`promote_type(S, eltype(U)) === S`, e.g. real `U` on a complex basis) stay on the
+  BLAS-3 fast path.
 - **Non-CUDA device backends** must override **both** `_is_device_array` (instance trait)
   and `_is_device_matrix_type` (type-level trait used by `is_threadsafe_basis(::Type)`),
   otherwise device storage may be treated as host memory (threaded kernels, host staging).
@@ -1044,5 +1047,13 @@ Behaviour notes for users and downstream basis implementers:
   matching the implicit default constructor at `fdc8803`.
 - `basistransform!` on device `StridedBasis`: device `U` with a different (promotable) eltype
   is converted by broadcast on the device (no scalar-indexing `copyto!` fallback); host `U`
-  that needs conversion/densification is staged through a lazily allocated, reused host
-  matrix `huBuf` instead of a fresh `Matrix` per call.
+  that needs conversion or densification (non-`Matrix{S}`) is staged through a lazily
+  allocated, reused host matrix `hUbuf` instead of a fresh `Matrix` per call (`hUbuf` is never
+  allocated for a same-eltype host `Matrix{S}`; reset by `copy_basis`/`deepcopy` and by
+  `KrylovKitCUDAExt.release_scratch!`).
+- `ArnoldiIterator` `expand!` appends the normalized residual via `pushscaled!!` (matching
+  `LanczosIterator`/`GKLIterator`); `GMRES` restart/deflation use `pushscaled!!` instead of
+  `push!(V, scale!!(…))`. No internal caller retains `residual(fact)` across `expand!`;
+  external callers must not retain it (now scaled in place and aliased to `V[k]` on
+  `OrthonormalBasis`).
+- `GKLIterator` docstring: `maxdim ≥ 1 + number of expand! steps`.

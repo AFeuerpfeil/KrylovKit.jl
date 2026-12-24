@@ -215,23 +215,29 @@ end
         basistransform!(b, Ud32_adj)
         @test Array(b.data[:, 1:nkeep]) ≈ b_prev2 * T.(Uh32) atol = 1.0f-4
 
-        # Host U path with different eltype: staged through lazily allocated host huBuf,
+        # Host U path with different eltype: staged through lazily allocated host hUbuf,
         # reused across calls (no new Matrix per call).
-        @test b.huBuf === nothing
+        @test b.hUbuf === nothing
+        # Same-eltype host Matrix{T} U uploads directly: hUbuf stays unallocated.
+        Uhm = Matrix(qr(randn(T, k, k)).Q)[:, 1:nkeep]
+        b_prev0 = Array(b.data[:, 1:k])
+        basistransform!(b, Uhm)
+        @test b.hUbuf === nothing
+        @test Array(b.data[:, 1:nkeep]) ≈ b_prev0 * Uhm atol = 1.0f-4
         Uh = Matrix(qr(randn(Float32, k, k)).Q)[:, 1:nkeep]
         basistransform!(b, Uh)
-        hu = b.huBuf
+        hu = b.hUbuf
         @test hu isa Matrix{T} && size(hu) == (b.maxdim, b.maxdim)
         b_prev3 = Array(b.data[:, 1:k])
         basistransform!(b, Uh)
-        @test b.huBuf === hu
+        @test b.hUbuf === hu
         @test Array(b.data[:, 1:nkeep]) ≈ b_prev3 * T.(Uh) atol = 1.0f-4
-        # Same-eltype non-Matrix host U (SubArray) also reuses huBuf
+        # Same-eltype non-Matrix host U (SubArray) also reuses hUbuf
         Uhs = Matrix(qr(randn(T, k, k)).Q)
         Usub = view(Uhs, :, 1:nkeep)
         b_prev4 = Array(b.data[:, 1:k])
         basistransform!(b, Usub)
-        @test b.huBuf === hu
+        @test b.hUbuf === hu
         @test Array(b.data[:, 1:nkeep]) ≈ b_prev4 * Usub atol = 1.0f-4
 
         # Allocation stability: warm host-U calls allocate a constant amount, well below
@@ -247,7 +253,7 @@ end
         UAsub = view(Matrix(qr(randn(T, K, K)).Q), :, 1:NK)
         f!(bb, UU) = (basistransform!(bb, UU); nothing)
         f!(bA, UA32); f!(bA, UAsub)
-        huA = bA.huBuf
+        huA = bA.hUbuf
         a2 = @allocated f!(bA, UA32)
         a3 = @allocated f!(bA, UA32)
         @test a2 == a3
@@ -256,7 +262,13 @@ end
         s2 = @allocated f!(bA, UAsub)
         @test s1 == s2
         @test s2 < sizeof(T) * K * NK
-        @test bA.huBuf === huA
+        @test bA.hUbuf === huA
+        # copy_basis / deepcopy reset the populated hUbuf; release_scratch! clears it.
+        @test copy_basis(bA).hUbuf === nothing
+        @test deepcopy(bA).hUbuf === nothing
+        ext = Base.get_extension(KrylovKit, :KrylovKitCUDAExt)
+        ext.release_scratch!(bA)
+        @test bA.hUbuf === nothing && bA.dUbuf === nothing
         CUDA.synchronize()
     end
 end

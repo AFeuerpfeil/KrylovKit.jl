@@ -271,7 +271,7 @@ Fields:
 - `buf::Union{Nothing, M}`: lazy device-homogeneous `(n, maxdim)` scratch for `basistransform!`.
 - `dhbuf::Union{Nothing, B}`: lazy device-side length-`maxdim` staging buffer (CPU ↔ device), or `nothing` on CPU.
 - `dUbuf::Union{Nothing, M}`: lazy device-side `(maxdim, maxdim)` staging buffer for `U` in `basistransform!`, or `nothing` on CPU.
-- `huBuf::Union{Nothing, Matrix{S}}`: lazy **host** `(maxdim, maxdim)` staging matrix used when a non-`Matrix{S}`
+- `hUbuf::Union{Nothing, Matrix{S}}`: lazy **host** `(maxdim, maxdim)` staging matrix used when a non-`Matrix{S}`
   host `U` must be converted/densified before upload to a device `data` in `basistransform!`.
 """
 mutable struct StridedBasis{
@@ -291,7 +291,7 @@ mutable struct StridedBasis{
     buf::Union{Nothing, M}
     dhbuf::Union{Nothing, B}
     dUbuf::Union{Nothing, M}
-    huBuf::Union{Nothing, Matrix{S}}
+    hUbuf::Union{Nothing, Matrix{S}}
 end
 
 function _normalize_weights(data::AbstractMatrix{S}, weights::Nothing) where {S <: Number}
@@ -425,18 +425,18 @@ Return the lazily allocated `(maxdim, maxdim)` device-homogeneous staging matrix
 end
 
 """
-    _ensure_huBuf!(b::StridedBasis) -> Matrix{S}
+    _ensure_hUbuf!(b::StridedBasis) -> Matrix{S}
 
 Return the lazily allocated host `(maxdim, maxdim)` staging matrix used to convert/densify
 a host `U` before uploading it to a device `data` in `basistransform!`.
 """
-@inline function _ensure_huBuf!(b::StridedBasis{<:Any, S}) where {S}
-    huBuf = b.huBuf
-    if huBuf === nothing
-        huBuf = Matrix{S}(undef, b.maxdim, b.maxdim)
-        b.huBuf = huBuf
+@inline function _ensure_hUbuf!(b::StridedBasis{<:Any, S}) where {S}
+    hUbuf = b.hUbuf
+    if hUbuf === nothing
+        hUbuf = Matrix{S}(undef, b.maxdim, b.maxdim)
+        b.hUbuf = hUbuf
     end
-    return huBuf::Matrix{S}
+    return hUbuf::Matrix{S}
 end
 
 # ==============================================================================
@@ -460,7 +460,7 @@ is_threadsafe_basis(b::StridedBasis) = !_is_device_matrix(b.data)
 
 Allocate a fresh backing matrix via `flatalloc(b.proto, b.maxdim)`, copy active columns
 `1:b.k`, rebuild pre-cached `colvecs`, share immutable `proto`/`weights`, and reset lazy
-scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`, `huBuf`) to `nothing`.
+scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`, `hUbuf`) to `nothing`.
 """
 function copy_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, M, P, W, H, B}
     newdata = flatalloc(b.proto, b.maxdim)
@@ -814,9 +814,9 @@ end
 
 # Upload host `U` into device `dU` (same shape). `Matrix{S}` sources are copied directly;
 # anything else (wrappers, other eltypes) is converted into the reusable host staging
-# matrix `huBuf` (`size(huBuf) >= size(U)`) first, so warm calls allocate no new `Matrix`.
+# matrix `hUbuf` first (precondition: `length(hUbuf) >= m * n`), so warm calls allocate no new `Matrix`.
 function _copy_host_mat_to_dev!(
-        dU::AbstractMatrix{S}, U::AbstractMatrix, huBuf::Matrix{S}
+        dU::AbstractMatrix{S}, U::AbstractMatrix, hUbuf::Matrix{S}
     ) where {S}
     if U isa Matrix{S}
         copyto!(dU, U)
@@ -825,9 +825,9 @@ function _copy_host_mat_to_dev!(
         # upload with the linear-offset `copyto!` (dense Array source, no scalar fallback).
         m, n = size(U)
         @inbounds for j in 1:n, i in 1:m
-            huBuf[i + (j - 1) * m] = convert(S, U[i, j])
+            hUbuf[i + (j - 1) * m] = convert(S, U[i, j])
         end
-        copyto!(dU, 1, huBuf, 1, m * n)
+        copyto!(dU, 1, hUbuf, 1, m * n)
     end
     return dU
 end
@@ -964,7 +964,7 @@ function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
         if _is_device_matrix(b.data)
             Us = reshape(view(vec(dUbuf), 1:(m * n)), m, n)
             if !_is_device_matrix(U)
-                _copy_host_mat_to_dev!(Us, U, _ensure_huBuf!(b))
+                _copy_host_mat_to_dev!(Us, U, _ensure_hUbuf!(b))
             else
                 # Device U with different eltype: broadcast converts on device (no
                 # scalar-indexing `copyto!` fallback).
@@ -986,7 +986,11 @@ function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
     Bdst = view(buf, :, 1:n)
     if _is_device_matrix(b.data) && !_is_device_matrix(U)
         dU = reshape(view(vec(_ensure_dUbuf!(b)), 1:(m * n)), m, n)
-        _copy_host_mat_to_dev!(dU, U, _ensure_huBuf!(b))
+        if U isa Matrix{S}
+            copyto!(dU, U)
+        else
+            _copy_host_mat_to_dev!(dU, U, _ensure_hUbuf!(b))
+        end
         mul!(Bdst, Vsrc, dU)
     else
         mul!(Bdst, Vsrc, U)

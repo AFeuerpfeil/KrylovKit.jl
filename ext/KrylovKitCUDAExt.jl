@@ -50,8 +50,9 @@ end
 """
     release_scratch!(b::KrylovKit.StridedBasis)
 
-Clear lazily allocated device scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`) on a
-`StridedBasis` so GPU memory can be reclaimed by the CUDA allocator without freeing `b.data`.
+Clear lazily allocated device scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`) and the host
+`U` staging matrix (`hUbuf`) on a `StridedBasis` so memory can be reclaimed (GPU memory by the
+CUDA allocator) without freeing `b.data`.
 
 Access this extension helper via `Base.get_extension`:
 ```julia
@@ -64,6 +65,7 @@ function release_scratch!(b::KrylovKit.StridedBasis)
     b.buf = nothing
     b.dhbuf = nothing
     b.dUbuf = nothing
+    b.hUbuf = nothing
     return b
 end
 

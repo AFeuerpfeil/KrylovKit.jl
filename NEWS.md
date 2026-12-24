@@ -4,16 +4,19 @@
 
 - `ArnoldiIterator{F,T,O}(operator, x₀, orth)` (partially parameterized compat constructor)
   converts its arguments like the implicit default constructor at `fdc8803`.
-- `StridedBasis` `basistransform!` on device storage: device `U` with a different eltype is
-  converted by on-device broadcast (no scalar-indexing fallback); host `U` requiring
-  conversion is staged through a lazily allocated, reused host buffer (`huBuf`) instead of a
-  per-call `Matrix` allocation.
+- `StridedBasis` `basistransform!` on device storage: device `U` with a different (promotable)
+  eltype is converted by on-device broadcast (no scalar-indexing fallback); host `U` requiring
+  conversion or densification (non-`Matrix{S}`) is staged through a lazily allocated, reused
+  host buffer (`hUbuf`) instead of a per-call `Matrix` allocation. `hUbuf` is not allocated for
+  a same-eltype host `Matrix{S}`, and is reset by `copy_basis`/`deepcopy` and
+  `KrylovKitCUDAExt.release_scratch!`.
 - `ArnoldiIterator` `expand!` now appends the normalized residual via `pushscaled!!` (as
   `LanczosIterator` already does), so the default `OrthonormalBasis` reuses the residual
   vector in place instead of allocating a scaled copy; `GMRES` restart/deflation paths use
   `pushscaled!!` instead of `push!(V, scale!!(…))` (identical on `OrthonormalBasis`, avoids
-  mutating the residual on `StridedBasis`). No caller retains `residual(fact)` across
-  `expand!`.
+  mutating the residual on `StridedBasis`). No internal caller retains `residual(fact)` across
+  `expand!`; external callers must not retain it (now scaled in place and aliased to `V[k]`
+  on `OrthonormalBasis`, matching Lanczos/GKL).
 - Documentation: `GKLIterator` capacity wording (`maxdim ≥ 1 + number of expand! steps`) and
   a 0.10.6 changelog section in `docs/src/man/basis_interface.md`.
 
@@ -46,8 +49,10 @@
 ### Behaviour notes
 
 - Capacity overflow on `StridedBasis` throws `ArgumentError`.
-- Precision-lowering `U` eltypes in `StridedBasis` `basistransform!` (e.g. `Float64` `U` on a
-  `Float32`/`ComplexF32` basis) take the generic fallback and require `flatcompatible`.
+- `StridedBasis` `basistransform!` with `promote_type(S, eltype(U)) !== S` (precision-lowering,
+  e.g. `Float64` `U` on a `Float32`/`ComplexF32` basis) takes the generic fallback, which
+  writes `promote_type`-typed vectors back via `setindex!` and throws `ArgumentError` when they
+  are not `flatcompatible` with the basis prototype.
 - Non-CUDA device backends must override both `_is_device_array` and
   `_is_device_matrix_type`.
 - Recommended: `StridedBasisSpec()` with `ClassicalGramSchmidt2()`.
