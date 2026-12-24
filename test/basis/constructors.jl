@@ -189,6 +189,11 @@ end
     @test ia5.basis === custom && ia5.maxdim == 16
     ia3p = @inferred ArnoldiIterator{typeof(A), typeof(x0), typeof(orth)}(A, x0, orth)
     @test ia3p.basis === OrthonormalBasisSpec() && ia3p.maxdim == KrylovDefaults.krylovdim[]
+    # 3-param compat ctor converts arguments like the fdc8803 default ctor
+    ia3c = ArnoldiIterator{typeof(A), Vector{Float64}, typeof(orth)}(A, Float32.(x0), orth)
+    @test ia3c.x₀ isa Vector{Float64}
+    @test ia3c.x₀ == Float64.(Float32.(x0))
+    @test ia3c.basis === OrthonormalBasisSpec() && ia3c.maxdim == KrylovDefaults.krylovdim[]
 
     # BlockLanczosIterator
     ib = @inferred BlockLanczosIterator(A, bx0, 18, orth, 1.0e-12; basis = custom)

@@ -1,6 +1,6 @@
 name = "KrylovKit"
 uuid = "0b1a1467-8014-51b9-945f-bf0ae24f4b77"
-version = "0.10.6"
+version = "0.10.7"
 authors = ["Jutho Haegeman"]
 
 [workspace]

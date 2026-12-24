@@ -150,9 +150,8 @@ already existing factorization (most information will be discarded) and
 [`shrink!(::GKLIterator, k)`](@ref) to shrink an existing factorization down to length `k`.
 
 When using a preallocated basis such as [`StridedBasisSpec`](@ref), `maxdim` sets the fixed
-basis capacity and must be at least the maximum Krylov dimension reached (i.e. `1` plus the
-number of [`expand!`](@ref) steps, or the number of `expand!` steps if `expand!` is capped at
-`maxdim - 1`).
+basis capacity and must satisfy `maxdim ≥ 1 + number of expand! steps` (see
+[`expand!`](@ref)).
 """
 struct GKLIterator{F, TU, O <: Orthogonalizer, B <: AbstractBasisSpec}
     operator::F

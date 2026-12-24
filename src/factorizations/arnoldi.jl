@@ -125,11 +125,13 @@ struct ArnoldiIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: Kry
     maxdim::Int
 end
 function ArnoldiIterator{F, T, O}(
-        operator::F, x₀::T, orth::O
+        operator, x₀, orth
     ) where {F, T, O <: Orthogonalizer}
+    # Converts like the implicit default constructor at fdc8803.
     basis = KrylovDefaults.basis
     return ArnoldiIterator{F, T, O, typeof(basis)}(
-        operator, x₀, orth, basis, KrylovDefaults.krylovdim[]
+        convert(F, operator), convert(T, x₀), convert(O, orth),
+        basis, KrylovDefaults.krylovdim[]
     )
 end
 function ArnoldiIterator(
@@ -230,7 +232,7 @@ function expand!(
     H = state.H
     r = state.r
     β = normres(state)
-    pushscaled!(V, r, 1 / β)
+    pushscaled!!(V, r, 1 / β)
     m = length(H)
     resize!(H, m + k + 1)
     r, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth)

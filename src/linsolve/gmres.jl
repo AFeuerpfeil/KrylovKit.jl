@@ -108,7 +108,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             if kept == 0
                 # Recompute residual without reevaluating operator
                 w = residual(fact)
-                push!(V, scale!!(w, 1 / normres(fact)))
+                pushscaled!!(V, w, 1 / normres(fact))
                 for i in 1:k
                     rmul!(V, gs[i]')
                 end
@@ -235,7 +235,7 @@ function _gmresdr_deflate!(fact::ArnoldiFactorization, y, gs, α₀, α₁, defl
     y[k + 1] = dot(w, z)
 
     V = basis(fact)
-    push!(V, scale!!(residual(fact), 1 / h))
+    pushscaled!!(V, residual(fact), 1 / h)
     basistransform!(V, hcat(vcat(U, zeros(T, 1, k)), w))
     B = rayleighquotient(fact)
     for j in 1:k, i in 1:(j + 1)

@@ -191,3 +191,72 @@ end
         @test norm(Ah_ns' * Array(w) - conj(λ) * Array(w)) < 1.0f-2
     end
 end
+
+@testset "GPU basistransform! mixed-eltype device U & reusable host staging (0.10.7)" begin
+    m, k, nkeep = 32, 6, 4
+    for T in (ComplexF32, Float64)
+        Qh = Matrix(qr(randn(T, m, k)).Q)
+        b = allocate_basis(StridedBasisSpec(), CUDA.zeros(T, m), 8)
+        for j in 1:k
+            push!(b, CuArray(Qh[:, j]))
+        end
+        # Device U with a different (promotable) eltype: broadcast-converted on device,
+        # no scalar-indexing fallback.
+        Uh32 = Matrix(qr(randn(Float32, k, k)).Q)[:, 1:nkeep]
+        Ud32 = CuArray(Uh32)
+        b_prev = Array(b.data[:, 1:k])
+        # Scalar indexing is disallowed in non-interactive sessions, so a scalar fallback errors.
+        basistransform!(b, Ud32)
+        @test length(b) == k
+        @test Array(b.data[:, 1:nkeep]) ≈ b_prev * T.(Uh32) atol = 1.0f-4
+        # Device adjoint wrapper with different eltype (k × nkeep view of a CuMatrix)
+        Ud32_adj = CuArray(Matrix(Uh32'))'
+        b_prev2 = Array(b.data[:, 1:k])
+        basistransform!(b, Ud32_adj)
+        @test Array(b.data[:, 1:nkeep]) ≈ b_prev2 * T.(Uh32) atol = 1.0f-4
+
+        # Host U path with different eltype: staged through lazily allocated host huBuf,
+        # reused across calls (no new Matrix per call).
+        @test b.huBuf === nothing
+        Uh = Matrix(qr(randn(Float32, k, k)).Q)[:, 1:nkeep]
+        basistransform!(b, Uh)
+        hu = b.huBuf
+        @test hu isa Matrix{T} && size(hu) == (b.maxdim, b.maxdim)
+        b_prev3 = Array(b.data[:, 1:k])
+        basistransform!(b, Uh)
+        @test b.huBuf === hu
+        @test Array(b.data[:, 1:nkeep]) ≈ b_prev3 * T.(Uh) atol = 1.0f-4
+        # Same-eltype non-Matrix host U (SubArray) also reuses huBuf
+        Uhs = Matrix(qr(randn(T, k, k)).Q)
+        Usub = view(Uhs, :, 1:nkeep)
+        b_prev4 = Array(b.data[:, 1:k])
+        basistransform!(b, Usub)
+        @test b.huBuf === hu
+        @test Array(b.data[:, 1:nkeep]) ≈ b_prev4 * Usub atol = 1.0f-4
+
+        # Allocation stability: warm host-U calls allocate a constant amount, well below
+        # one (K × NK) Matrix{T} (the old per-call `Utmp`). Use a larger basis so the
+        # bound is not dominated by small fixed wrapper/launch allocations.
+        K, NK = 48, 32
+        bA = allocate_basis(StridedBasisSpec(), CUDA.zeros(T, 256), 64)
+        QA = Matrix(qr(randn(T, 256, K)).Q)
+        for j in 1:K
+            push!(bA, CuArray(QA[:, j]))
+        end
+        UA32 = Matrix(qr(randn(Float32, K, K)).Q)[:, 1:NK]
+        UAsub = view(Matrix(qr(randn(T, K, K)).Q), :, 1:NK)
+        f!(bb, UU) = (basistransform!(bb, UU); nothing)
+        f!(bA, UA32); f!(bA, UAsub)
+        huA = bA.huBuf
+        a2 = @allocated f!(bA, UA32)
+        a3 = @allocated f!(bA, UA32)
+        @test a2 == a3
+        @test a3 < sizeof(T) * K * NK
+        s1 = @allocated f!(bA, UAsub)
+        s2 = @allocated f!(bA, UAsub)
+        @test s1 == s2
+        @test s2 < sizeof(T) * K * NK
+        @test bA.huBuf === huA
+        CUDA.synchronize()
+    end
+end

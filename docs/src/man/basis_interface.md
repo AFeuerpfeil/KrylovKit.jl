@@ -462,6 +462,7 @@ mutable struct StridedBasis{
     buf::Union{Nothing, M}         # lazy device-homogeneous (n, maxdim) scratch for `basistransform!` via `_ensure_buf!(b)`
     dhbuf::Union{Nothing, B}       # lazy device-side length-`maxdim` staging buffer (CPU host `y`/`x` -> device `gemv`), or `nothing` on CPU
     dUbuf::Union{Nothing, M}       # lazy device-side `(maxdim, maxdim)` staging buffer (CPU host `U` -> device `gemm`), or `nothing` on CPU
+    huBuf::Union{Nothing, Matrix{S}} # (0.10.7) lazy HOST `(maxdim, maxdim)` staging matrix for converting/densifying non-`Matrix{S}` host `U` before upload
 end
 ```
 
@@ -1015,3 +1016,33 @@ cloudtop2-test-run --root ~/projects/QuantumSimulator/julia --timeout 900 -- \
   env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
   ~/bin/julia --startup-file=no --project=. QSMPS/test/runtests.jl --fast
 ```
+
+## Changelog (0.10.6)
+
+Behaviour notes for users and downstream basis implementers:
+
+- **Capacity overflow on `StridedBasis` throws `ArgumentError`.** Pushing beyond `maxdim`
+  (`push!`, `pushscaled!`, `pushscaled!!`) raises an `ArgumentError` with a
+  "StridedBasis capacity overflow" message. Previously this situation did not arise
+  (only the dynamically growing `OrthonormalBasis` existed); other fixed-capacity bases may
+  still throw `BoundsError` per §4.1. Size `maxdim` per the capacity table in §3.3
+  (e.g. `krylovdim + 1` for `GMRES`, `maxdim ≥ 1 + number of expand! steps` for `GKLIterator`).
+- **Precision-lowering `U` eltypes take the generic fallback.** In
+  `basistransform!(b::StridedBasis{<:Any,S}, U)`, a `U` whose eltype does not promote to `S`
+  (e.g. a `Float64` `U` on a `Float32`/`ComplexF32` basis) is routed through the generic
+  `Basis{T}` fallback, which requires `flatcompatible` column vectors. Promotable mixed
+  eltypes (e.g. real `U` on a complex basis) stay on the BLAS-3 fast path.
+- **Non-CUDA device backends** must override **both** `_is_device_array` (instance trait)
+  and `_is_device_matrix_type` (type-level trait used by `is_threadsafe_basis(::Type)`),
+  otherwise device storage may be treated as host memory (threaded kernels, host staging).
+- **Recommended spec**: use `StridedBasisSpec()` together with `ClassicalGramSchmidt2()`
+  (BLAS-2 `gemv` projections on contiguous column storage) for large dense / GPU vectors.
+
+### 0.10.7 follow-up fixes
+
+- `ArnoldiIterator{F,T,O}(operator, x₀, orth)` converts its arguments to `F`/`T`/`O` again,
+  matching the implicit default constructor at `fdc8803`.
+- `basistransform!` on device `StridedBasis`: device `U` with a different (promotable) eltype
+  is converted by broadcast on the device (no scalar-indexing `copyto!` fallback); host `U`
+  that needs conversion/densification is staged through a lazily allocated, reused host
+  matrix `huBuf` instead of a fresh `Matrix` per call.
