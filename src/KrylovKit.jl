@@ -39,7 +39,7 @@ export LanczosIterator, BlockLanczosIterator, ArnoldiIterator, GKLIterator, BiAr
 export CG, GMRES, BiCGStab, Lanczos, BlockLanczos, Arnoldi, GKL, GolubYe, LSMR, BiArnoldi
 export KrylovDefaults, EigSorter
 export RecursiveVec, InnerProductVec, Block
-export AbstractBasisSpec, OrthonormalBasisSpec
+export AbstractBasisSpec, OrthonormalBasisSpec, StridedBasisSpec
 
 # Multithreading
 const _NTHREADS = Ref(1)
@@ -179,6 +179,7 @@ include("dense/reflector.jl")
 include("factorizations/krylov.jl")
 include("factorizations/lanczos.jl")
 include("factorizations/blocklanczos.jl")
+include("stridedbasis.jl")
 include("factorizations/arnoldi.jl")
 include("factorizations/biarnoldi.jl")
 include("factorizations/gkl.jl")
