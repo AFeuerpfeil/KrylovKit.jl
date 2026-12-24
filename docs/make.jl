@@ -17,6 +17,7 @@ makedocs(;
             "man/reallinear.md",
             "man/algorithms.md",
             "man/implementation.md",
+            "man/basis_interface.md",
         ],
     ],
     format = Documenter.HTML(; prettyurls = get(ENV, "CI", nothing) == "true")
