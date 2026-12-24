@@ -1,0 +1,1119 @@
+# Preallocated contiguous-column Krylov basis (`StridedBasis`) and opt-in traits.
+
+# ==============================================================================
+# Device detection trait (extended in ext/KrylovKitCUDAExt.jl; no CUDA in core)
+# ==============================================================================
+
+"""
+    _is_device_array(data::AbstractArray) -> Bool
+
+Return `true` if `data` resides on a compute device (e.g. a GPU `CuArray`), unwrapping
+`SubArray`, `ReshapedArray`, `Adjoint`, and `Transpose` via `parent`.
+Defaults to `false` for all host arrays; `ext/KrylovKitCUDAExt.jl` overrides this to
+`true` for `CuArray`.
+"""
+_is_device_array(::AbstractArray) = false
+_is_device_array(data::SubArray) = _is_device_array(parent(data))
+_is_device_array(data::Base.ReshapedArray) = _is_device_array(parent(data))
+_is_device_array(data::Adjoint) = _is_device_array(parent(data))
+_is_device_array(data::Transpose) = _is_device_array(parent(data))
+
+"""
+    _is_device_matrix(data::AbstractMatrix) -> Bool
+
+Return `true` if `data` resides on a compute device (e.g. a GPU `CuMatrix`), requiring
+host ↔ device staging for CPU-side coefficient vectors and matrices.
+
+Unwraps `SubArray`, `ReshapedArray`, `Adjoint`, and `Transpose` via `parent`.
+Defaults to `false` for all host arrays; `ext/KrylovKitCUDAExt.jl` overrides this to
+`true` for `CuMatrix`.
+"""
+_is_device_matrix(data::AbstractMatrix) = _is_device_array(data)
+
+"""
+    _is_device_vector(v::AbstractVector) -> Bool
+
+Internal helper matching `_is_device_matrix` for 1D arrays (used to verify whether
+`innerweights(x)` already resides on the same device as `flatstorage(x)`).
+"""
+_is_device_vector(v::AbstractVector) = _is_device_array(v)
+
+# ==============================================================================
+# Opt-in flat-storage traits (zero type piracy)
+# ==============================================================================
+
+"""
+    flatstorage(x) -> Union{Nothing, AbstractVector}
+
+Return a contiguous 1D view/alias of `x`'s numerical storage (same memory, no copy),
+or `nothing` if `x` cannot be stored as a flat column of a matrix (e.g. `Tuple`,
+`MinimalVec`, non-contiguous arrays, or heterogeneous blocks).
+
+Default: `flatstorage(::Any) = nothing`.
+"""
+flatstorage(::Any) = nothing
+
+flatstorage(x::Vector{<:Number}) = x
+flatstorage(x::Array{<:Number}) = vec(x)
+flatstorage(x::DenseVector{<:Number}) = x
+
+"""
+    flatcompatible(proto, x) -> Bool
+
+Return `true` if `x` is layout-compatible with column storage allocated from `proto`
+(matching flat length, eltype, device, and for `TensorMap` matching vector spaces /
+sector structure). Used to guard `push!` / `setindex!` against mismatched inputs.
+
+Default: checks `flatstorage(proto) !== nothing && flatstorage(x) !== nothing &&
+length(fp) == length(fx) && eltype(fp) === eltype(fx) &&
+_is_device_vector(fp) == _is_device_vector(fx)`.
+"""
+function flatcompatible(proto, x)
+    fp = flatstorage(proto)
+    fx = flatstorage(x)
+    return fp !== nothing && fx !== nothing &&
+        length(fp) == length(fx) &&
+        eltype(fp) === eltype(fx) &&
+        _is_device_vector(fp) == _is_device_vector(fx)
+end
+
+"""
+    wrapflat(prototype, col::AbstractVector)
+
+Construct a vector of `prototype`'s type/metadata/space **aliasing** the column view `col`
+(zero copy).
+
+On CPU, `Array{S,N}` / `Vector{S}` wrapping preserves `size(proto)` and guarantees a
+zero-offset array (`Base.memoryrefoffset(vec.ref) == 1` on Julia ≥ 1.11):
+- **Julia ≥ 1.11**: `mem = unsafe_wrap(Memory{S}, pointer(data, (j - 1) * n + 1), n)`
+  followed by `Base.wrap(Array, mem, size(proto))`.
+- **Julia 1.10**: `unsafe_wrap(Array, pointer(data, (j - 1) * n + 1), size(proto); own = false)`.
+
+The returned view is valid **only** while the backing `StridedBasis` (and its `data`
+buffer) remains alive and slot `j` is not shifted by `popfirst!`.
+"""
+function wrapflat end
+
+function wrapflat(proto::Vector{S}, col::AbstractVector{S}) where {S <: Number}
+    length(col) == length(proto) ||
+        throw(DimensionMismatch("column length $(length(col)) != prototype length $(length(proto))"))
+    @static if VERSION >= v"1.11"
+        if col isa Array{S, 1} && Base.memoryrefoffset(col.ref) == 1
+            return col
+        end
+        n = length(col)
+        if col isa SubArray{S, 1, <:Matrix{S}} || col isa Array{S, 1}
+            mem = unsafe_wrap(Memory{S}, pointer(col), n)
+            return Base.wrap(Array, mem, (n,))
+        end
+        throw(ArgumentError("wrapflat(::Vector, col) requires contiguous Matrix/Array column storage, got $(typeof(col))"))
+    else
+        n = length(col)
+        if col isa Array{S, 1}
+            return col
+        elseif col isa SubArray{S, 1, <:Matrix{S}}
+            return unsafe_wrap(Array, pointer(col), (n,); own = false)
+        end
+        throw(ArgumentError("wrapflat(::Vector, col) requires contiguous Matrix/Array column storage, got $(typeof(col))"))
+    end
+end
+
+function wrapflat(proto::Array{S, N}, col::AbstractVector{S}) where {S <: Number, N}
+    length(col) == length(proto) ||
+        throw(DimensionMismatch("column length $(length(col)) != prototype length $(length(proto))"))
+    @static if VERSION >= v"1.11"
+        if col isa Array{S, 1} && Base.memoryrefoffset(col.ref) == 1
+            return N == 1 ? col : reshape(col, size(proto))
+        end
+        n = length(col)
+        if col isa SubArray{S, 1, <:Matrix{S}} || col isa Array{S, 1}
+            mem = unsafe_wrap(Memory{S}, pointer(col), n)
+            return Base.wrap(Array, mem, size(proto))
+        end
+        throw(ArgumentError("wrapflat(::Array, col) requires contiguous Matrix/Array column storage, got $(typeof(col))"))
+    else
+        n = length(col)
+        if col isa Array{S, 1}
+            return N == 1 ? col : reshape(col, size(proto))
+        elseif col isa SubArray{S, 1, <:Matrix{S}}
+            return unsafe_wrap(Array, pointer(col), size(proto); own = false)
+        end
+        throw(ArgumentError("wrapflat(::Array, col) requires contiguous Matrix/Array column storage, got $(typeof(col))"))
+    end
+end
+
+function wrapflat(proto::DenseVector{S}, col::AbstractVector{S}) where {S <: Number}
+    length(col) == length(proto) || throw(DimensionMismatch("column length $(length(col)) != prototype length $(length(proto))"))
+    return col
+end
+
+"""
+    innerweights(x) -> Union{Nothing, AbstractVector{<:Real}}
+
+Return optional real positive (or zero on padding) per-element diagonal weights `w` such
+that the Krylov inner product satisfies `inner(x, y) == dot(flatstorage(x), w .* flatstorage(y))`
+(e.g. `TensorKit` SU(2) quantum-dimension weights `dim(c)`), or `nothing` for the standard
+Euclidean inner product.
+
+Columns are ALWAYS stored **raw** (unweighted) in `data`: `getindex`, `unproject!!`,
+`rank1update!`, and `basistransform!` remain unweighted; `innerweights` is applied **only**
+during projection / orthogonalization (`project!!`, `orthogonalize!!`, `block_reorthogonalize!`).
+
+Default: `innerweights(::Any) = nothing`.
+"""
+innerweights(::Any) = nothing
+innerweights(::DenseArray) = nothing
+
+"""
+    flatalloc(proto, maxdim::Int) -> AbstractMatrix
+
+Optional allocator hook returning an `(n, maxdim)` matrix on the same device/memory pool
+as `proto` (e.g. pinned host memory or mmap-backed matrix).
+
+Default: `fv = flatstorage(proto); similar(fv, eltype(fv), (length(fv), maxdim))`.
+"""
+function flatalloc(proto, maxdim::Int)
+    fv = flatstorage(proto)
+    return similar(fv, eltype(fv), (length(fv), maxdim))
+end
+
+# ==============================================================================
+# Zero-offset column view builder (per Julia version; pre-cached in b.colvecs)
+# ==============================================================================
+
+@inline function _column_view(data::Matrix{S}, j::Int, n::Int) where {S <: Number}
+    @static if VERSION >= v"1.11"
+        mem = unsafe_wrap(Memory{S}, pointer(data, (j - 1) * n + 1), n)
+        return Base.wrap(Array, mem, (n,))
+    else
+        return unsafe_wrap(Array, pointer(data, (j - 1) * n + 1), (n,); own = false)
+    end
+end
+
+@inline function _column_view(data::AbstractMatrix, j::Int, ::Int)
+    return view(data, :, j)
+end
+
+function _build_colvecs(data::M, proto::P, maxdim::Int) where {S <: Number, M <: AbstractMatrix{S}, P}
+    n = size(data, 1)
+    T = typeof(proto)
+    colvecs = Vector{T}(undef, maxdim)
+    @inbounds for j in 1:maxdim
+        colvecs[j] = wrapflat(proto, _column_view(data, j, n))
+    end
+    return colvecs
+end
+
+# Build an owned independent vector matching `proto` with a copy of `col`.
+function _copy_owned(proto::Array{S, N}, col::AbstractVector{S}) where {S <: Number, N}
+    out = similar(proto)
+    copyto!(vec(out), col)
+    return out
+end
+
+function _copy_owned(proto::P, col::AbstractVector) where {P}
+    colcopy = similar(col)
+    copyto!(colcopy, col)
+    return wrapflat(proto, colcopy)
+end
+
+# ==============================================================================
+# StridedBasisSpec & StridedBasis
+# ==============================================================================
+
+"""
+    StridedBasisSpec() <: AbstractBasisSpec
+
+Basis specification that allocates a contiguous column-stored [`StridedBasis`](@ref)
+backed by a single preallocated `AbstractMatrix` (`Matrix` on CPU, `CuMatrix` on GPU
+via `KrylovKitCUDAExt`).
+
+For vector types where `flatstorage(v) === nothing` (such as `Tuple`, `RealVec`,
+`InnerProductVec`, or `MinimalVec`), `allocate_basis(::StridedBasisSpec, v, maxdim)`
+falls back in a type-stable manner to `allocate_basis(OrthonormalBasisSpec(), v, maxdim)`.
+"""
+struct StridedBasisSpec <: AbstractBasisSpec end
+
+"""
+    StridedBasis{T, S, M, P, W, H, B} <: Basis{T}
+
+Preallocated Krylov basis storing up to `maxdim` vectors as columns of one contiguous
+matrix `data` of size `(n, maxdim)`.
+
+Fields:
+- `data::M`: `(n, maxdim)` contiguous column storage (`Matrix{S}` on CPU, `CuMatrix{S}` on GPU).
+- `k::Int`: active column count (`0 <= k <= maxdim`).
+- `maxdim::Int`: capacity (`== size(data, 2)`).
+- `proto::P`: prototype metadata passed to `wrapflat` and `flatcompatible`.
+- `colvecs::Vector{T}`: pre-cached wrapped column views (`length == maxdim`); zero per-`getindex` allocation.
+- `weights::W`: `nothing` (Euclidean) or dense length-`n` real metric weights on the **same device** as `data`.
+- `hbuf::H`: preallocated **host** length-`maxdim` buffer for CPU-facing coefficients.
+- `wbuf::Union{Nothing, B}`: lazy device-homogeneous length-`n` scratch for weighted `project!!`.
+- `buf::Union{Nothing, M}`: lazy device-homogeneous `(n, maxdim)` scratch for `basistransform!`.
+- `dhbuf::Union{Nothing, B}`: lazy device-side length-`maxdim` staging buffer (CPU ↔ device), or `nothing` on CPU.
+- `dUbuf::Union{Nothing, M}`: lazy device-side `(maxdim, maxdim)` staging buffer for `U` in `basistransform!`, or `nothing` on CPU.
+"""
+mutable struct StridedBasis{
+    T, S <: Number, M <: AbstractMatrix{S}, P,
+    W <: Union{Nothing, AbstractVector{<:Real}},
+    H <: AbstractVector{S},
+    B <: AbstractVector{S},
+} <: Basis{T}
+    data::M
+    k::Int
+    maxdim::Int
+    proto::P
+    colvecs::Vector{T}
+    weights::W
+    hbuf::H
+    wbuf::Union{Nothing, B}
+    buf::Union{Nothing, M}
+    dhbuf::Union{Nothing, B}
+    dUbuf::Union{Nothing, M}
+end
+
+function _normalize_weights(data::AbstractMatrix{S}, weights::Nothing) where {S <: Number}
+    return nothing
+end
+function _normalize_weights(data::AbstractMatrix{S}, weights::AbstractVector{<:Real}) where {S <: Number}
+    n = size(data, 1)
+    length(weights) == n || throw(DimensionMismatch("length(weights) = $(length(weights)) != size(data, 1) = $n"))
+    RT = real(S)
+    if _is_device_matrix(data) && !_is_device_vector(weights)
+        wdev = similar(data, RT, n)
+        copyto!(wdev, eltype(weights) === RT ? weights : convert(Vector{RT}, weights))
+        return wdev
+    elseif !_is_device_matrix(data) && _is_device_vector(weights)
+        whost = Vector{RT}(undef, n)
+        copyto!(whost, weights)
+        return whost
+    elseif eltype(weights) !== RT
+        wconv = similar(data, RT, n)
+        copyto!(wconv, weights)
+        return wconv
+    else
+        return weights
+    end
+end
+
+"""
+    StridedBasis(data, k, proto, weights = nothing; hbuf = nothing)
+
+Construct a `StridedBasis` backed by preallocated matrix `data` of size `(n, maxdim)`
+with `k` active columns (`0 <= k <= maxdim`) and prototype `proto`.
+"""
+function StridedBasis(
+        data::M, k::Int, proto::P,
+        weights::W = nothing;
+        hbuf::Union{Nothing, AbstractVector{S}} = nothing,
+    ) where {
+        S <: Number, M <: AbstractMatrix{S}, P,
+        W <: Union{Nothing, AbstractVector{<:Real}},
+    }
+    n, maxdim = size(data)
+    0 <= k <= maxdim || throw(ArgumentError("active column count k = $k out of range 0:$maxdim"))
+    w = _normalize_weights(data, weights)
+    if hbuf === nothing
+        hbuf_val = Vector{S}(undef, maxdim)
+    else
+        length(hbuf) == maxdim || throw(DimensionMismatch("length(hbuf) = $(length(hbuf)) != maxdim = $maxdim"))
+        hbuf_val = hbuf
+    end
+    colvecs = _build_colvecs(data, proto, maxdim)
+    T = eltype(colvecs)
+    B = typeof(similar(data, S, 0))
+    return StridedBasis{T, S, M, P, typeof(w), typeof(hbuf_val), B}(
+        data, k, maxdim, proto, colvecs, w, hbuf_val, nothing, nothing, nothing, nothing
+    )
+end
+
+function allocate_basis(::StridedBasisSpec, v::T, maxdim::Int) where {T}
+    fv = flatstorage(v)
+    if fv === nothing
+        return allocate_basis(OrthonormalBasisSpec(), v, maxdim)
+    end
+    data = flatalloc(v, maxdim)
+    w = innerweights(v)
+    if w !== nothing
+        # Zero-init padding when weighted so 0.0 * NaN cannot poison projections (R-MEM5).
+        fill!(data, zero(eltype(data)))
+    end
+    return StridedBasis(data, 0, v, w)
+end
+
+# ==============================================================================
+# Lazy scratch buffer helpers (device-homogeneous with `b.data`)
+# ==============================================================================
+
+"""
+    _ensure_buf!(b::StridedBasis) -> M
+
+Return the lazily allocated `(n, maxdim)` device-homogeneous scratch matrix for `basistransform!`.
+"""
+@inline function _ensure_buf!(b::StridedBasis{<:Any, S, M}) where {S, M}
+    buf = b.buf
+    if buf === nothing
+        buf = flatalloc(b.proto, b.maxdim)
+        b.buf = buf
+    end
+    return buf::M
+end
+
+"""
+    _ensure_wbuf!(b::StridedBasis) -> B
+
+Return the lazily allocated length-`n` device-homogeneous scratch vector for weighted `project!!`.
+"""
+@inline function _ensure_wbuf!(b::StridedBasis{<:Any, S, <:Any, <:Any, <:Any, <:Any, B}) where {S, B}
+    wbuf = b.wbuf
+    if wbuf === nothing
+        wbuf = similar(b.data, S, size(b.data, 1))
+        b.wbuf = wbuf
+    end
+    return wbuf::B
+end
+
+"""
+    _ensure_dhbuf!(b::StridedBasis) -> B
+
+Return the lazily allocated length-`maxdim` device-side staging vector (host ↔ device transfers).
+"""
+@inline function _ensure_dhbuf!(b::StridedBasis{<:Any, S, <:Any, <:Any, <:Any, <:Any, B}) where {S, B}
+    dhbuf = b.dhbuf
+    if dhbuf === nothing
+        dhbuf = similar(b.data, S, b.maxdim)
+        b.dhbuf = dhbuf
+    end
+    return dhbuf::B
+end
+
+"""
+    _ensure_dUbuf!(b::StridedBasis) -> M
+
+Return the lazily allocated `(maxdim, maxdim)` device-homogeneous staging matrix for `U` in
+`basistransform!`.
+"""
+@inline function _ensure_dUbuf!(b::StridedBasis{<:Any, S, M}) where {S, M}
+    dUbuf = b.dUbuf
+    if dUbuf === nothing
+        dUbuf = similar(b.data, S, b.maxdim, b.maxdim)
+        b.dUbuf = dUbuf
+    end
+    return dUbuf::M
+end
+
+# ==============================================================================
+# Traits & Copying
+# ==============================================================================
+
+"""
+    is_threadsafe_basis(b::StridedBasis) -> Bool
+
+Returns `true` for CPU `StridedBasis` (concurrent `getindex` read-safe only), and `false`
+for device-backed `StridedBasis` (`_is_device_matrix(b.data) == true`), where GPU execution
+is single-task / single-stream.
+"""
+is_threadsafe_basis(b::StridedBasis) = !_is_device_matrix(b.data)
+
+"""
+    copy_basis(b::StridedBasis) -> StridedBasis
+
+Allocate a fresh backing matrix via `flatalloc(b.proto, b.maxdim)`, copy active columns
+`1:b.k`, rebuild pre-cached `colvecs`, share immutable `proto`/`weights`, and reset lazy
+scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`) to `nothing`.
+"""
+function copy_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, M, P, W, H, B}
+    newdata = flatalloc(b.proto, b.maxdim)
+    if b.weights !== nothing
+        fill!(newdata, zero(S))
+    end
+    if b.k > 0
+        copyto!(view(newdata, :, 1:b.k), view(b.data, :, 1:b.k))
+    end
+    newcolvecs = _build_colvecs(newdata, b.proto, b.maxdim)
+    newhbuf = similar(b.hbuf)
+    return StridedBasis{T, S, M, P, W, H, B}(
+        newdata, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
+        newhbuf, nothing, nothing, nothing, nothing
+    )
+end
+
+function Base.deepcopy_internal(b::StridedBasis{T, S, M, P, W, H, B}, stackdict::IdDict) where {T, S, M, P, W, H, B}
+    haskey(stackdict, b) && return stackdict[b]::StridedBasis{T, S, M, P, W, H, B}
+    newdata = flatalloc(b.proto, b.maxdim)
+    if b.weights !== nothing
+        fill!(newdata, zero(S))
+    end
+    if b.k > 0
+        copyto!(view(newdata, :, 1:b.k), view(b.data, :, 1:b.k))
+    end
+    newcolvecs = _build_colvecs(newdata, b.proto, b.maxdim)
+    newhbuf = similar(b.hbuf)
+    c = StridedBasis{T, S, M, P, W, H, B}(
+        newdata, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
+        newhbuf, nothing, nothing, nothing, nothing
+    )
+    stackdict[b] = c
+    return c
+end
+
+# ==============================================================================
+# Required Basis{T} Primitives (§4.1) & I/O-avoidance Hooks (§4.4)
+# ==============================================================================
+
+Base.length(b::StridedBasis) = b.k
+function Base.sizehint!(b::StridedBasis, ::Int)
+    return b
+end
+
+@inline function Base.getindex(b::StridedBasis, i::Integer)
+    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
+    return @inbounds b.colvecs[i]
+end
+
+@inline function _check_compatible(b::StridedBasis, v)
+    flatcompatible(b.proto, v) ||
+        throw(ArgumentError("vector of type $(typeof(v)) is not flatcompatible with StridedBasis prototype $(typeof(b.proto))"))
+    return nothing
+end
+
+function Base.setindex!(b::StridedBasis, v, i::Integer)
+    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
+    _check_compatible(b, v)
+    copyto!(view(b.data, :, i), flatstorage(v))
+    return b
+end
+
+function Base.push!(b::StridedBasis, v)
+    knew = b.k + 1
+    knew <= b.maxdim || throw(BoundsError(b, knew))
+    _check_compatible(b, v)
+    copyto!(view(b.data, :, knew), flatstorage(v))
+    b.k = knew
+    return b
+end
+
+function Base.pop!(b::StridedBasis)
+    b.k >= 1 || throw(ArgumentError("cannot pop! from an empty StridedBasis"))
+    out = _copy_owned(b.proto, view(b.data, :, b.k))
+    b.k -= 1
+    return out
+end
+
+"""
+    popfirst!(b::StridedBasis)
+
+Remove and return the first vector as an owned copy, shifting columns `2:k` into `1:(k-1)`
+using a forward column-by-column loop (safe on CUDA where overlapping `copyto!` is UB).
+
+**Invalidates all outstanding column views** obtained via `getindex`.
+"""
+function Base.popfirst!(b::StridedBasis)
+    b.k >= 1 || throw(ArgumentError("cannot popfirst! from an empty StridedBasis"))
+    out = _copy_owned(b.proto, view(b.data, :, 1))
+    for j in 1:(b.k - 1)
+        copyto!(view(b.data, :, j), view(b.data, :, j + 1))
+    end
+    b.k -= 1
+    return out
+end
+
+Base.empty!(b::StridedBasis) = (b.k = 0; return b)
+
+function Base.resize!(b::StridedBasis, k::Int)
+    0 <= k <= b.k || throw(ArgumentError("StridedBasis resize! is shrink-only: requested $k with length $(b.k)"))
+    b.k = k
+    return b
+end
+
+function truncate!(b::StridedBasis, k::Int)
+    0 <= k <= b.k || throw(ArgumentError("StridedBasis truncate! requires 0 <= $k <= $(b.k)"))
+    b.k = k
+    return b
+end
+
+function setscaled!(b::StridedBasis{<:Any, S}, i::Int, x, α::Number) where {S}
+    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
+    _check_compatible(b, x)
+    dst = view(b.data, :, i)
+    if iszero(α)
+        fill!(dst, zero(S))
+    else
+        src = flatstorage(x)
+        a = convert(S, α)
+        dst .= a .* src
+    end
+    return b
+end
+
+function pushscaled!(b::StridedBasis{<:Any, S}, r, α::Number) where {S}
+    knew = b.k + 1
+    knew <= b.maxdim || throw(BoundsError(b, knew))
+    _check_compatible(b, r)
+    dst = view(b.data, :, knew)
+    if iszero(α)
+        fill!(dst, zero(S))
+    else
+        src = flatstorage(r)
+        a = convert(S, α)
+        dst .= a .* src
+    end
+    b.k = knew
+    return b
+end
+
+pushscaled!!(b::StridedBasis, r, α::Number) = pushscaled!(b, r, α)
+
+# ==============================================================================
+# Helper: generic Basis fallback loops (used on mixed-eltype / incompatible inputs)
+# ==============================================================================
+
+function _generic_project!!(
+        y::AbstractVector, b::StridedBasis, x,
+        α::Number, β::Number, r
+    )
+    length(y) == length(r) || throw(DimensionMismatch())
+    @inbounds for j in 1:length(r)
+        if iszero(β)
+            y[j] = α * inner(b[r[j]], x)
+        else
+            y[j] = β * y[j] + α * inner(b[r[j]], x)
+        end
+    end
+    return y
+end
+
+function _generic_unproject!!(
+        y, b::StridedBasis, x::AbstractVector,
+        α::Number, β::Number, r
+    )
+    length(x) == length(r) || throw(DimensionMismatch())
+    if iszero(β)
+        y = scale!!(y, false)
+    elseif β != 1
+        y = scale!!(y, β)
+    end
+    @inbounds for (i, ri) in enumerate(r)
+        y = add!!(y, b[ri], α * x[i])
+    end
+    return y
+end
+
+function _generic_rank1update!(
+        b::StridedBasis, y, x::AbstractVector,
+        α::Number, β::Number, r
+    )
+    length(x) == length(r) || throw(DimensionMismatch())
+    @inbounds for (i, ri) in enumerate(r)
+        if β == 1
+            b[ri] = add!!(b[ri], y, α * conj(x[i]))
+        elseif iszero(β)
+            b[ri] = scale!!(b[ri], y, α * conj(x[i]))
+        else
+            b[ri] = add!!(b[ri], y, α * conj(x[i]), β)
+        end
+    end
+    return b
+end
+
+function _generic_basistransform!(b::StridedBasis, U::AbstractMatrix)
+    m, n = size(U)
+    m == b.k || throw(DimensionMismatch())
+    n <= m || throw(DimensionMismatch())
+    b2 = [zerovector(b[1], promote_type(scalartype(b[1]), eltype(U))) for _ in 1:n]
+    for j in 1:n
+        b2[j] = scale!!(b2[j], b[1], U[1, j])
+        for i in 2:m
+            b2[j] = add!!(b2[j], b[i], U[i, j])
+        end
+    end
+    for j in 1:n
+        b[j] = b2[j]
+    end
+    return b
+end
+
+# Real-basis × complex-vector split helper for unproject!! (R-NUM3, host path).
+function _unproject_real_complex_cpu!(
+        yflat::AbstractVector{Complex{R}}, Vr::AbstractMatrix{R},
+        x::AbstractVector{Complex{R}}, α::Number, β::Number
+    ) where {R <: Real}
+    # y = β * y + α * Vr * x; split into real and imag parts (handles complex α, β).
+    if iszero(β)
+        fill!(yflat, zero(Complex{R}))
+    elseif β != 1
+        yflat .*= convert(Complex{R}, β)
+    end
+    n = length(yflat)
+    k = length(x)
+    # Contiguous real/imag buffers are avoided via stride-2 views over reinterpret(R, ...);
+    # note: if BLAS rejects strided vectors on a given matrix type, fall back to generic loop.
+    yri = reinterpret(R, yflat)
+    yre = view(yri, 1:2:(2n - 1))
+    yim = view(yri, 2:2:(2n))
+    xri = reinterpret(R, x)
+    xre = view(xri, 1:2:(2k - 1))
+    xim = view(xri, 2:2:(2k))
+    a_re = convert(R, real(α))
+    a_im = convert(R, imag(α))
+    if iszero(a_im)
+        mul!(yre, Vr, xre, a_re, one(R))
+        mul!(yim, Vr, xim, a_re, one(R))
+    else
+        # α * (xr + i xi) = (ar xr - ai xi) + i (ar xi + ai xr)
+        mul!(yre, Vr, xre, a_re, one(R))
+        mul!(yre, Vr, xim, -a_im, one(R))
+        mul!(yim, Vr, xim, a_re, one(R))
+        mul!(yim, Vr, xre, a_im, one(R))
+    end
+    return yflat
+end
+
+# ==============================================================================
+# BLAS-2 / BLAS-3 Kernels on StridedBasis (§5.4)
+# ==============================================================================
+
+function _weighted_flat!(b::StridedBasis{<:Any, S}, xflat::AbstractVector) where {S}
+    if b.weights === nothing
+        return xflat
+    else
+        wb = _ensure_wbuf!(b)
+        wb .= b.weights .* xflat
+        return wb
+    end
+end
+
+function project!!(
+        y::AbstractVector, b::StridedBasis{<:Any, S}, x,
+        α::Number = true, β::Number = false, r = Base.OneTo(length(b))
+    ) where {S}
+    nr = length(r)
+    length(y) == nr || throw(DimensionMismatch("length(y) = $(length(y)) != length(r) = $nr"))
+    if nr == 0
+        return y
+    end
+    fx = flatstorage(x)
+    if eltype(y) === S && fx !== nothing && flatcompatible(b.proto, x) &&
+            !(S <: Real && (α isa Complex || β isa Complex))
+        Vr = view(b.data, :, r)
+        xw = _weighted_flat!(b, fx)
+        a = convert(S, α)
+        βs = iszero(β) ? false : convert(S, β)
+        if _is_device_matrix(b.data) && !_is_device_vector(y)
+            dy = view(_ensure_dhbuf!(b), 1:nr)
+            iszero(β) || copyto!(dy, y)
+            mul!(dy, Vr', xw, a, βs)
+            copyto!(y, dy)
+        else
+            mul!(y, Vr', xw, a, βs)
+        end
+        return y
+    end
+    return _generic_project!!(y, b, x, α, β, r)
+end
+
+function unproject!!(
+        y, b::StridedBasis{<:Any, S}, x::AbstractVector,
+        α::Number = true, β::Number = false, r = Base.OneTo(length(b))
+    ) where {S}
+    nr = length(r)
+    length(x) == nr || throw(DimensionMismatch("length(x) = $(length(x)) != length(r) = $nr"))
+    if nr == 0
+        return iszero(β) ? scale!!(y, false) : (β == 1 ? y : scale!!(y, β))
+    end
+    fy = flatstorage(y)
+    if fy !== nothing && flatcompatible(b.proto, y) && eltype(x) === S &&
+            !(S <: Real && (α isa Complex || β isa Complex))
+        Vr = view(b.data, :, r)
+        a = convert(S, α)
+        βs = iszero(β) ? false : convert(S, β)
+        if _is_device_matrix(b.data) && !_is_device_vector(x)
+            dx = view(_ensure_dhbuf!(b), 1:nr)
+            copyto!(dx, x)
+            mul!(fy, Vr, dx, a, βs)
+        else
+            mul!(fy, Vr, x, a, βs)
+        end
+        return y
+    elseif S <: Real && fy !== nothing && eltype(fy) === Complex{S} &&
+           eltype(x) === Complex{S} && length(fy) == size(b.data, 1) &&
+           !_is_device_matrix(b.data) && !_is_device_vector(x) &&
+           fy isa StridedVector{Complex{S}} && x isa StridedVector{Complex{S}}
+        # Mixed-eltype real basis × complex coeffs (R-NUM3): split re/im via two real gemvs.
+        Vr = view(b.data, :, r)
+        _unproject_real_complex_cpu!(fy, Vr, x, α, β)
+        return y
+    end
+    return _generic_unproject!!(y, b, x, α, β, r)
+end
+
+@inline function _rank1update_cpu!(
+        Vr::StridedMatrix{S}, fy::StridedVector{S}, x::StridedVector{S},
+        a::S, β::Number
+    ) where {S <: LinearAlgebra.BlasFloat}
+    if iszero(β)
+        fill!(Vr, zero(S))
+    elseif β != 1
+        rmul!(Vr, convert(S, β))
+    end
+    # LinearAlgebra.BLAS.ger!(a, fy, x, Vr) computes Vr += a * fy * x' for both BlasReal and BlasComplex.
+    LinearAlgebra.BLAS.ger!(a, fy, x, Vr)
+    return Vr
+end
+
+@fastmath function rank1update!(
+        b::StridedBasis{<:Any, S}, y, x::AbstractVector,
+        α::Number = true, β::Number = true, r = Base.OneTo(length(b))
+    ) where {S}
+    nr = length(r)
+    length(x) == nr || throw(DimensionMismatch("length(x) = $(length(x)) != length(r) = $nr"))
+    nr == 0 && return b
+    fy = flatstorage(y)
+    if fy !== nothing && flatcompatible(b.proto, y) && eltype(x) === S &&
+            !(S <: Real && (α isa Complex || β isa Complex))
+        Vr = view(b.data, :, r)
+        a = convert(S, α)
+        if _is_device_matrix(b.data) && !_is_device_vector(x)
+            βs = iszero(β) ? false : convert(S, β)
+            dx = view(_ensure_dhbuf!(b), 1:nr)
+            copyto!(dx, x)
+            mul!(Vr, reshape(fy, :, 1), dx', a, βs)
+        elseif S <: LinearAlgebra.BlasFloat && Vr isa StridedMatrix{S} &&
+                fy isa StridedVector{S} && x isa StridedVector{S}
+            _rank1update_cpu!(Vr, fy, x, a, β)
+        else
+            βs = iszero(β) ? false : convert(S, β)
+            mul!(Vr, reshape(fy, :, 1), x', a, βs)
+        end
+        return b
+    end
+    return _generic_rank1update!(b, y, x, α, β, r)
+end
+
+"""
+    basistransform!(b::StridedBasis, U::AbstractMatrix) -> b
+
+Replace `b[1:n]` with `b[1:m] * U` where `(m, n) = size(U)`, `m == length(b)`, `n <= m`.
+Uses lazily allocated `b.buf` and ALWAYS copies back into `b.data[:, 1:n]` (no pointer swap).
+Leaves `length(b) == m` unchanged (callers overwrite `b[keep+1]` then call `shrink!`).
+"""
+function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
+    m, n = size(U)
+    m == b.k || throw(DimensionMismatch("size(U, 1) = $m != length(b) = $(b.k)"))
+    n <= m || throw(DimensionMismatch("size(U, 2) = $n > size(U, 1) = $m"))
+    n == 0 && return b
+    if eltype(U) !== S
+        return _generic_basistransform!(b, U)
+    end
+    buf = _ensure_buf!(b)
+    Vsrc = view(b.data, :, 1:m)
+    Bdst = view(buf, :, 1:n)
+    if _is_device_matrix(b.data) && !_is_device_matrix(U)
+        dU = view(_ensure_dUbuf!(b), 1:m, 1:n)
+        copyto!(dU, U)
+        mul!(Bdst, Vsrc, dU)
+    else
+        mul!(Bdst, Vsrc, U)
+    end
+    copyto!(view(b.data, :, 1:n), Bdst)
+    # b.k intentionally left equal to m (B-2).
+    return b
+end
+
+# ==============================================================================
+# Givens & Householder right-multiplication (§5.4, R-NUM NB)
+# ==============================================================================
+
+# Matches KrylovKit's convention in src/dense/givens.jl (NOT BLAS.rot!):
+#   q1' = c * q1 - conj(s) * q2
+#   q2' = s * q1 + c * q2
+@fastmath function _givens_cols_simd!(q1::AbstractVector, q2::AbstractVector, c, s)
+    cs = conj(s)
+    @inbounds @simd for i in eachindex(q1, q2)
+        a = q1[i]
+        b = q2[i]
+        q1[i] = c * a - cs * b
+        q2[i] = s * a + c * b
+    end
+    return nothing
+end
+
+function LinearAlgebra.rmul!(b::StridedBasis, G::Givens)
+    @boundscheck (1 <= G.i1 <= b.k && 1 <= G.i2 <= b.k) || throw(BoundsError(b, (G.i1, G.i2)))
+    q1 = view(b.data, :, G.i1)
+    q2 = view(b.data, :, G.i2)
+    c = G.c
+    s = G.s
+    if !_is_device_matrix(b.data)
+        _givens_cols_simd!(q1, q2, c, s)
+    else
+        # Device-safe out-of-place fused update using lazy buf's first column (zero extra alloc).
+        tmp = view(_ensure_buf!(b), :, 1)
+        cs = conj(s)
+        @. tmp = c * q1 - cs * q2
+        @. q2 = s * q1 + c * q2
+        copyto!(q1, tmp)
+    end
+    return b
+end
+
+function LinearAlgebra.rmul!(b::StridedBasis, H::Householder)
+    v = H.v
+    r = H.r
+    β = H.β
+    iszero(β) && return b
+    length(r) == 0 && return b
+    w = zerovector(b[first(r)])
+    w = unproject!!(w, b, v, true, false, r)
+    rank1update!(b, w, v, -β, true, r)
+    return b
+end
+
+# ==============================================================================
+# Orthogonalization on StridedBasis (§5.4, fused weighted MGS)
+# ==============================================================================
+
+@fastmath function _weighted_dot(q::AbstractVector, w::AbstractVector{<:Real}, v::AbstractVector)
+    s = zero(promote_type(eltype(q), eltype(w), eltype(v)))
+    @inbounds @simd for i in eachindex(q, w, v)
+        s += conj(q[i]) * w[i] * v[i]
+    end
+    return s
+end
+
+@fastmath function _axpy_col!(y::AbstractVector, a, x::AbstractVector)
+    @inbounds @simd for i in eachindex(y, x)
+        y[i] += a * x[i]
+    end
+    return y
+end
+
+function _mgs_pass!(
+        vflat::AbstractVector, b::StridedBasis{<:Any, S}, x::AbstractVector,
+        accumulate::Bool
+    ) where {S}
+    k = b.k
+    k == 0 && return x
+    w = b.weights
+    if w === nothing
+        @inbounds for j in 1:k
+            qj = view(b.data, :, j)
+            s = dot(qj, vflat)
+            if !_is_device_matrix(b.data)
+                _axpy_col!(vflat, -s, qj)
+            else
+                axpy!(-s, qj, vflat)
+            end
+            x[j] = accumulate ? x[j] + s : s
+        end
+    elseif !_is_device_matrix(b.data)
+        # Fused single-pass weighted MGS on CPU (no wbuf traffic — R-NUM NB).
+        @inbounds for j in 1:k
+            qj = view(b.data, :, j)
+            s = _weighted_dot(qj, w, vflat)
+            _axpy_col!(vflat, -s, qj)
+            x[j] = accumulate ? x[j] + s : s
+        end
+    else
+        # Device weighted MGS using wbuf (no scalar indexing).
+        wb = _ensure_wbuf!(b)
+        @inbounds for j in 1:k
+            qj = view(b.data, :, j)
+            wb .= w .* vflat
+            s = dot(qj, wb)
+            axpy!(-s, qj, vflat)
+            x[j] = accumulate ? x[j] + s : s
+        end
+    end
+    return x
+end
+
+function _cgs_pass!(
+        v, b::StridedBasis{<:Any, S}, s::AbstractVector
+    ) where {S}
+    k = b.k
+    k == 0 && return v, s
+    s = project!!(s, b, v, true, false)
+    v = unproject!!(v, b, s, -one(S), true)
+    return v, s
+end
+
+function _weighted_norm(b::StridedBasis, v)
+    fv = flatstorage(v)
+    if b.weights === nothing
+        return norm(fv)
+    elseif !_is_device_matrix(b.data)
+        return sqrt(max(zero(real(eltype(fv))), real(_weighted_dot(fv, b.weights, fv))))
+    else
+        wb = _ensure_wbuf!(b)
+        wb .= b.weights .* fv
+        return sqrt(max(zero(real(eltype(fv))), real(dot(fv, wb))))
+    end
+end
+
+function orthogonalize!!(v::T, b::StridedBasis{T}, alg::Orthogonalizer) where {T}
+    S = promote_type(scalartype(v), scalartype(T))
+    c = Vector{S}(undef, length(b))
+    return orthogonalize!!(v, b, c, alg)
+end
+
+function orthogonalize!!(
+        v::T, b::StridedBasis{T, S}, x::AbstractVector, ::ClassicalGramSchmidt
+    ) where {T, S}
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    v, x = _cgs_pass!(v, b, x)
+    return (v, x)
+end
+
+function reorthogonalize!!(
+        v::T, b::StridedBasis{T, S}, x::AbstractVector, ::ClassicalGramSchmidt
+    ) where {T, S}
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    if eltype(x) === S && !_is_device_vector(x) && flatstorage(v) !== nothing && flatcompatible(b.proto, v)
+        s = view(b.hbuf, 1:k)
+        v, s = _cgs_pass!(v, b, s)
+        x .+= s
+    elseif eltype(x) === S && _is_device_vector(x) && flatstorage(v) !== nothing && flatcompatible(b.proto, v)
+        # Same-device coefficient vector (rare): avoid host hbuf mismatch.
+        s = similar(x)
+        v, s = _cgs_pass!(v, b, s)
+        x .+= s
+    else
+        s = similar(x)
+        s = project!!(s, b, v)
+        v = unproject!!(v, b, s, -1, 1)
+        x .+= s
+    end
+    return (v, x)
+end
+
+function orthogonalize!!(
+        v::T, b::StridedBasis{T}, x::AbstractVector, ::ClassicalGramSchmidt2
+    ) where {T}
+    (v, x) = orthogonalize!!(v, b, x, ClassicalGramSchmidt())
+    return reorthogonalize!!(v, b, x, ClassicalGramSchmidt())
+end
+
+function orthogonalize!!(
+        v::T, b::StridedBasis{T}, x::AbstractVector, alg::ClassicalGramSchmidtIR
+    ) where {T}
+    fv = flatstorage(v)
+    nold = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    (v, x) = orthogonalize!!(v, b, x, ClassicalGramSchmidt())
+    nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    while eps(one(nnew)) < nnew < alg.η * nold
+        nold = nnew
+        (v, x) = reorthogonalize!!(v, b, x, ClassicalGramSchmidt())
+        nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    end
+    return (v, x)
+end
+
+function orthogonalize!!(
+        v::T, b::StridedBasis{T, S}, x::AbstractVector, ::ModifiedGramSchmidt
+    ) where {T, S}
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    fv = flatstorage(v)
+    if eltype(x) === S && !_is_device_vector(x) && fv !== nothing && flatcompatible(b.proto, v)
+        _mgs_pass!(fv, b, x, false)
+        return (v, x)
+    end
+    for (i, q) in enumerate(b)
+        s = inner(q, v)
+        v = add!!(v, q, -s)
+        x[i] = s
+    end
+    return (v, x)
+end
+
+function reorthogonalize!!(
+        v::T, b::StridedBasis{T, S}, x::AbstractVector, ::ModifiedGramSchmidt
+    ) where {T, S}
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    fv = flatstorage(v)
+    if eltype(x) === S && !_is_device_vector(x) && fv !== nothing && flatcompatible(b.proto, v)
+        _mgs_pass!(fv, b, x, true)
+        return (v, x)
+    end
+    for (i, q) in enumerate(b)
+        s = inner(q, v)
+        v = add!!(v, q, -s)
+        x[i] += s
+    end
+    return (v, x)
+end
+
+function orthogonalize!!(
+        v::T, b::StridedBasis{T}, x::AbstractVector, ::ModifiedGramSchmidt2
+    ) where {T}
+    (v, x) = orthogonalize!!(v, b, x, ModifiedGramSchmidt())
+    return reorthogonalize!!(v, b, x, ModifiedGramSchmidt())
+end
+
+function orthogonalize!!(
+        v::T, b::StridedBasis{T}, x::AbstractVector, alg::ModifiedGramSchmidtIR
+    ) where {T}
+    fv = flatstorage(v)
+    nold = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    (v, x) = orthogonalize!!(v, b, x, ModifiedGramSchmidt())
+    nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    while eps(one(nnew)) < nnew < alg.η * nold
+        nold = nnew
+        (v, x) = reorthogonalize!!(v, b, x, ModifiedGramSchmidt())
+        nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    end
+    return (v, x)
+end
+
+# ==============================================================================
+# Block reorthogonalization (local scratch — R-MEM6, R-NUM NB)
+# ==============================================================================
+
+"""
+    block_reorthogonalize!(R::Block{T}, V::StridedBasis{T}) -> R
+
+Orthogonalize every vector in block `R` against `V` using BLAS-3 GEMM with local scratch
+matrices `(n, p)` and `(k, p)` when all vectors in `R` are `flatcompatible` with `V.proto`.
+Falls back to the generic element-by-element MGS loop otherwise.
+"""
+function block_reorthogonalize!(R::Block{T}, V::StridedBasis{T, S}) where {T, S}
+    k = V.k
+    p = length(R)
+    (k == 0 || p == 0) && return R
+    if !all(r -> flatcompatible(V.proto, r), R.vec)
+        for i in 1:p
+            for q in V
+                R[i], _ = orthogonalize!!(R[i], q, ModifiedGramSchmidt())
+            end
+        end
+        return R
+    end
+    n = size(V.data, 1)
+    Rm = similar(V.data, S, n, p)
+    @inbounds for j in 1:p
+        copyto!(view(Rm, :, j), flatstorage(R[j]))
+    end
+    Vk = view(V.data, :, 1:k)
+    H = similar(V.data, S, k, p)
+    if V.weights === nothing
+        mul!(H, Vk', Rm)
+        mul!(Rm, Vk, H, -one(S), one(S))
+    else
+        WRm = similar(V.data, S, n, p)
+        WRm .= V.weights .* Rm
+        mul!(H, Vk', WRm)
+        mul!(Rm, Vk, H, -one(S), one(S))
+    end
+    @inbounds for j in 1:p
+        copyto!(flatstorage(R[j]), view(Rm, :, j))
+    end
+    return R
+end
