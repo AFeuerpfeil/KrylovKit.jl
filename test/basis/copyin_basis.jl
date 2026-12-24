@@ -368,6 +368,17 @@ end
         @test A' * U ≈ V * rayleighquotient(fact)'
         @test basis(fact, Val(:U)).max_inflight[] <= 1
         @test basis(fact, Val(:V)).max_inflight[] <= 1
+
+        # GKLIterator with keepvecs = false must not overflow CopyInBasis (B1)
+        it_nokv = GKLIterator(wrapop(A, Val(mode)), wrapvec(u0, Val(mode)), mgs, false; basis = spec, maxdim = m)
+        f_nokv = initialize(it_nokv; verbosity = SILENT_LEVEL)
+        @test f_nokv.U isa CopyInBasis && f_nokv.U.maxdim == m
+        @test f_nokv.V isa CopyInBasis && f_nokv.V.maxdim == m
+        for _ in 1:4
+            expand!(it_nokv, f_nokv; verbosity = SILENT_LEVEL)
+        end
+        @test length(f_nokv) == 5
+        @test length(f_nokv.U) == 5 && length(f_nokv.V) == 5
     end
 
     # 5. BiArnoldiIterator

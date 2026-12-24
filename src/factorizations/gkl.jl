@@ -148,6 +148,11 @@ and `expand!(::GKLIterator, ::GKLFactorization)`(@ref) expands the factorization
 See also [`initialize!(::GKLIterator, ::GKLFactorization)`](@ref) to initialize in an
 already existing factorization (most information will be discarded) and
 [`shrink!(::GKLIterator, k)`](@ref) to shrink an existing factorization down to length `k`.
+
+When using a preallocated basis such as [`StridedBasisSpec`](@ref), `maxdim` sets the fixed
+basis capacity and must be at least the maximum Krylov dimension reached (i.e. `1` plus the
+number of [`expand!`](@ref) steps, or the number of `expand!` steps if `expand!` is capped at
+`maxdim - 1`).
 """
 struct GKLIterator{F, TU, O <: Orthogonalizer, B <: AbstractBasisSpec}
     operator::F
@@ -164,6 +169,14 @@ struct GKLIterator{F, TU, O <: Orthogonalizer, B <: AbstractBasisSpec}
         end
         return new{F, TU, O, B}(operator, u₀, orth, keepvecs, basis, maxdim)
     end
+end
+function GKLIterator{F, TU, O}(
+        operator::F, u₀::TU, orth::O, keepvecs::Bool
+    ) where {F, TU, O <: Orthogonalizer}
+    basis = KrylovDefaults.basis
+    return GKLIterator{F, TU, O, typeof(basis)}(
+        operator, u₀, orth, keepvecs, basis, KrylovDefaults.krylovdim[]
+    )
 end
 function GKLIterator(
         operator::F, u₀::TU, orth::O, keepvecs::Bool, basis::B, maxdim::Int
@@ -220,7 +233,7 @@ function initialize(iter::GKLIterator; verbosity::Int = KrylovDefaults.verbosity
     r = add!!(r, u, -α)
     β = norm(r)
 
-    maxdim = iter.keepvecs ? iter.maxdim : 2
+    maxdim = iter.maxdim
     U = allocate_basis(iter.basis, u, maxdim)
     push!(U, u)
     V = allocate_basis(iter.basis, v, maxdim)

@@ -96,6 +96,18 @@ function pushscaled!!(b::Basis, r, α::Number)
 end
 
 """
+    _dropfirst!(b::Basis) -> b
+
+Remove the first vector from basis `b` without returning it, allowing preallocated bases
+such as `StridedBasis` to shift columns in place without allocating an owned copy.
+Default fallback discards the return value of `popfirst!(b)`.
+"""
+function _dropfirst!(b::Basis)
+    popfirst!(b)
+    return b
+end
+
+"""
     copy_basis(b::Basis) -> Basis
 
 Return an independent copy of basis `b` whose mutations do not affect `b` and vice versa.

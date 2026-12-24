@@ -130,6 +130,10 @@ factorization in place. See also [`initialize!(::KrylovIterator,
 ::KrylovFactorization)`](@ref) to initialize in an already existing factorization (most
 information will be discarded) and [`shrink!(::KrylovFactorization, k)`](@ref) to shrink an
 existing factorization down to length `k`.
+
+When using a preallocated basis such as [`StridedBasisSpec`](@ref) with `keepvecs = true`,
+`maxdim` sets the fixed basis capacity and must be at least the number of [`expand!`](@ref)
+steps plus `1` (the maximum Krylov dimension reached).
 """
 struct LanczosIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: KrylovIterator{F, T}
     operator::F
@@ -151,6 +155,17 @@ struct LanczosIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: Kry
         end
         return new{F, T, O, B}(operator, x₀, orth, keepvecs, basis, maxdim)
     end
+end
+function LanczosIterator{F, T, O}(
+        operator::F,
+        x₀::T,
+        orth::O,
+        keepvecs::Bool
+    ) where {F, T, O <: Orthogonalizer}
+    basis = KrylovDefaults.basis
+    return LanczosIterator{F, T, O, typeof(basis)}(
+        operator, x₀, orth, keepvecs, basis, KrylovDefaults.krylovdim[]
+    )
 end
 function LanczosIterator(
         operator::F,
@@ -283,7 +298,7 @@ function expand!(
     αs = push!(state.αs, real(α))
     βs = push!(state.βs, β)
 
-    !iter.keepvecs && popfirst!(state.V) # remove oldest V if not keepvecs
+    !iter.keepvecs && _dropfirst!(state.V) # remove oldest V if not keepvecs
 
     state.k += 1
     state.r = r

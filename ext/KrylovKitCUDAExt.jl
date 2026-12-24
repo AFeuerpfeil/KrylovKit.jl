@@ -7,6 +7,7 @@ using LinearAlgebra: LinearAlgebra, mul!
 # Device detection: strictly public CUDA API only (compat CUDA = "5, 6").
 KrylovKit._is_device_array(::CuArray) = true
 KrylovKit._is_device_matrix(::CuMatrix) = true
+KrylovKit._is_device_matrix_type(::Type{<:CuMatrix}) = true
 KrylovKit._is_device_vector(::CuVector) = true
 
 # Opt-in flat-storage traits for CuArray / CuVector.
@@ -51,6 +52,12 @@ end
 
 Clear lazily allocated device scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`) on a
 `StridedBasis` so GPU memory can be reclaimed by the CUDA allocator without freeing `b.data`.
+
+Access this extension helper via `Base.get_extension`:
+```julia
+ext = Base.get_extension(KrylovKit, :KrylovKitCUDAExt)
+ext !== nothing && ext.release_scratch!(b)
+```
 """
 function release_scratch!(b::KrylovKit.StridedBasis)
     b.wbuf = nothing

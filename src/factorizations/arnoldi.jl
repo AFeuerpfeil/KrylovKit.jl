@@ -112,6 +112,10 @@ factorization in place. See also [`initialize!(::KrylovIterator,
 ::KrylovFactorization)`](@ref) to initialize in an already existing factorization (most
 information will be discarded) and [`shrink!(::KrylovFactorization, k)`](@ref) to shrink an
 existing factorization down to length `k`.
+
+When using a preallocated basis such as [`StridedBasisSpec`](@ref), `maxdim` sets the fixed
+basis capacity and must be at least the number of [`expand!`](@ref) steps plus `1` (the
+maximum Krylov dimension reached).
 """
 struct ArnoldiIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: KrylovIterator{F, T}
     operator::F
@@ -119,6 +123,14 @@ struct ArnoldiIterator{F, T, O <: Orthogonalizer, B <: AbstractBasisSpec} <: Kry
     orth::O
     basis::B
     maxdim::Int
+end
+function ArnoldiIterator{F, T, O}(
+        operator::F, x₀::T, orth::O
+    ) where {F, T, O <: Orthogonalizer}
+    basis = KrylovDefaults.basis
+    return ArnoldiIterator{F, T, O, typeof(basis)}(
+        operator, x₀, orth, basis, KrylovDefaults.krylovdim[]
+    )
 end
 function ArnoldiIterator(
         A, x₀, orth = KrylovDefaults.orth;

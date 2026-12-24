@@ -132,6 +132,10 @@ corresponding `BlockLanczosFactorization`.
 Here, [`initialize(::KrylovIterator)`](@ref) produces the first Krylov factorization,
 and [`expand!(iter::KrylovIterator, fact::KrylovFactorization)`](@ref) expands the
 factorization in place.
+
+When using a preallocated basis such as [`StridedBasisSpec`](@ref), `maxdim` sets the fixed
+basis capacity and must be at least the total number of basis vectors accumulated across
+[`initialize`](@ref) and [`expand!`](@ref) steps.
 """
 struct BlockLanczosIterator{F, T, O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec} <: KrylovIterator{F, T}
     operator::F
@@ -145,6 +149,14 @@ struct BlockLanczosIterator{F, T, O <: Orthogonalizer, S <: Real, B <: AbstractB
         ) where {F, T, O <: Orthogonalizer, S <: Real, B <: AbstractBasisSpec}
         return new{F, T, O, S, B}(operator, x₀, maxdim, orth, qr_tol, basis)
     end
+end
+function BlockLanczosIterator{F, T, O, S}(
+        operator::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S
+    ) where {F, T, O <: Orthogonalizer, S <: Real}
+    basis = KrylovDefaults.basis
+    return BlockLanczosIterator{F, T, O, S, typeof(basis)}(
+        operator, x₀, maxdim, orth, qr_tol, basis
+    )
 end
 function BlockLanczosIterator(
         operator::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S, basis::B

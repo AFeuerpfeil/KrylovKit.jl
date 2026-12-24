@@ -41,6 +41,7 @@ end
     b = allocate_basis(StridedBasisSpec(), dv, 6)
     @test b isa StridedBasis
     @test !is_threadsafe_basis(b) # R-MEM7: false for device matrices
+    @test !is_threadsafe_basis(typeof(b)) # NB5: type-level matches instance method
     @test length(b) == 0
 
     # Verify view(CuMatrix, :, j) preserves column offsets on device (OQ-3)
@@ -129,6 +130,14 @@ end
         b_prev2 = Array(b.data[:, 1:k])
         basistransform!(b, U_adj)
         @test Array(b.data[:, 1:4]) ≈ b_prev2 * U_adj atol = 1.0f-4
+
+        # Mixed-eltype real U on complex GPU basis (NB3)
+        if T <: Complex
+            U_real_h = Matrix(qr(randn(real(T), k, 4)).Q)
+            b_prev3 = Array(b.data[:, 1:k])
+            basistransform!(b, U_real_h)
+            @test Array(b.data[:, 1:4]) ≈ b_prev3 * U_real_h atol = 1.0f-4
+        end
 
         # Non-contiguous host row views in project!! / unproject!!
         M_row = fill(T(NaN), 3, k)

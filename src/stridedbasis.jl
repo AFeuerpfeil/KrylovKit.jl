@@ -19,6 +19,24 @@ _is_device_array(data::Adjoint) = _is_device_array(parent(data))
 _is_device_array(data::Transpose) = _is_device_array(parent(data))
 
 """
+    _is_device_matrix_type(::Type{<:AbstractMatrix}) -> Bool
+
+Type-level counterpart to [`_is_device_matrix`](@ref), returning `true` for device-resident
+matrix types (e.g. `CuMatrix`, and wrappers such as `SubArray`, `Base.ReshapedArray`,
+`Adjoint`, `Transpose` around one). Defaults to `false` for host matrix types;
+`ext/KrylovKitCUDAExt.jl` overrides this to `true` for `CuMatrix`.
+"""
+_is_device_matrix_type(::Type{<:AbstractMatrix}) = false
+_is_device_matrix_type(::Type{<:SubArray{<:Any, 2, P}}) where {P <: AbstractMatrix} =
+    _is_device_matrix_type(P)
+_is_device_matrix_type(::Type{<:Base.ReshapedArray{<:Any, 2, P}}) where {P <: AbstractMatrix} =
+    _is_device_matrix_type(P)
+_is_device_matrix_type(::Type{<:Adjoint{<:Any, P}}) where {P <: AbstractMatrix} =
+    _is_device_matrix_type(P)
+_is_device_matrix_type(::Type{<:Transpose{<:Any, P}}) where {P <: AbstractMatrix} =
+    _is_device_matrix_type(P)
+
+"""
     _is_device_matrix(data::AbstractMatrix) -> Bool
 
 Return `true` if `data` resides on a compute device (e.g. a GPU `CuMatrix`), requiring
@@ -228,9 +246,10 @@ Basis specification that allocates a contiguous column-stored [`StridedBasis`](@
 backed by a single preallocated `AbstractMatrix` (`Matrix` on CPU, `CuMatrix` on GPU
 via `KrylovKitCUDAExt`).
 
-For vector types where `flatstorage(v) === nothing` (such as `Tuple`, `RealVec`,
-`InnerProductVec`, or `MinimalVec`), `allocate_basis(::StridedBasisSpec, v, maxdim)`
-falls back in a type-stable manner to `allocate_basis(OrthonormalBasisSpec(), v, maxdim)`.
+For vector types where `flatstorage(v) === nothing` or `!isbitstype(eltype(flatstorage(v)))`
+(such as `Tuple`, `RealVec`, `InnerProductVec`, `MinimalVec`, or `Vector{BigFloat}`),
+`allocate_basis(::StridedBasisSpec, v, maxdim)` falls back in a type-stable manner to
+`allocate_basis(OrthonormalBasisSpec(), v, maxdim)`.
 """
 struct StridedBasisSpec <: AbstractBasisSpec end
 
@@ -329,7 +348,7 @@ end
 
 function allocate_basis(::StridedBasisSpec, v::T, maxdim::Int) where {T}
     fv = flatstorage(v)
-    if fv === nothing
+    if fv === nothing || !isbitstype(eltype(fv))
         return allocate_basis(OrthonormalBasisSpec(), v, maxdim)
     end
     data = flatalloc(v, maxdim)
@@ -408,11 +427,14 @@ end
 
 """
     is_threadsafe_basis(b::StridedBasis) -> Bool
+    is_threadsafe_basis(::Type{<:StridedBasis}) -> Bool
 
 Returns `true` for CPU `StridedBasis` (concurrent `getindex` read-safe only), and `false`
 for device-backed `StridedBasis` (`_is_device_matrix(b.data) == true`), where GPU execution
 is single-task / single-stream.
 """
+is_threadsafe_basis(::Type{<:StridedBasis{T, S, M}}) where {T, S, M} =
+    !_is_device_matrix_type(M)
 is_threadsafe_basis(b::StridedBasis) = !_is_device_matrix(b.data)
 
 """
@@ -486,7 +508,10 @@ end
 
 function Base.push!(b::StridedBasis, v)
     knew = b.k + 1
-    knew <= b.maxdim || throw(BoundsError(b, knew))
+    knew <= b.maxdim || throw(ArgumentError(
+        "StridedBasis capacity overflow: attempted to push column $knew into a basis with maxdim = $(b.maxdim). " *
+        "Pass a larger `maxdim` keyword argument to the iterator (e.g. `maxdim >= number of expand! steps + 1`)."
+    ))
     _check_compatible(b, v)
     copyto!(view(b.data, :, knew), flatstorage(v))
     b.k = knew
@@ -526,6 +551,15 @@ function Base.popfirst!(b::StridedBasis)
     return out
 end
 
+function _dropfirst!(b::StridedBasis)
+    b.k >= 1 || throw(ArgumentError("cannot _dropfirst! from an empty StridedBasis"))
+    for j in 1:(b.k - 1)
+        copyto!(view(b.data, :, j), view(b.data, :, j + 1))
+    end
+    b.k -= 1
+    return b
+end
+
 Base.empty!(b::StridedBasis) = (b.k = 0; return b)
 
 function Base.resize!(b::StridedBasis, k::Int)
@@ -556,7 +590,10 @@ end
 
 function pushscaled!(b::StridedBasis{<:Any, S}, r, α::Number) where {S}
     knew = b.k + 1
-    knew <= b.maxdim || throw(BoundsError(b, knew))
+    knew <= b.maxdim || throw(ArgumentError(
+        "StridedBasis capacity overflow: attempted to push column $knew into a basis with maxdim = $(b.maxdim). " *
+        "Pass a larger `maxdim` keyword argument to the iterator (e.g. `maxdim >= number of expand! steps + 1`)."
+    ))
     _check_compatible(b, r)
     dst = view(b.data, :, knew)
     if iszero(α)
@@ -890,7 +927,36 @@ function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
     n <= m || throw(DimensionMismatch("size(U, 2) = $n > size(U, 1) = $m"))
     n == 0 && return b
     if eltype(U) !== S
-        return _generic_basistransform!(b, U)
+        if promote_type(S, eltype(U)) !== S
+            return _generic_basistransform!(b, U)
+        end
+        # Real U on complex basis (e.g. Hermitian Lanczos restarts): convert U into lazy
+        # S-typed (maxdim, maxdim) scratch and stay on the BLAS-3 mul! fast path.
+        buf = _ensure_buf!(b)
+        Vsrc = view(b.data, :, 1:m)
+        Bdst = view(buf, :, 1:n)
+        dUbuf = _ensure_dUbuf!(b)
+        if _is_device_matrix(b.data)
+            Us = reshape(view(vec(dUbuf), 1:(m * n)), m, n)
+            if !_is_device_matrix(U)
+                Utmp = Matrix{S}(undef, m, n)
+                @inbounds for j in 1:n, i in 1:m
+                    Utmp[i, j] = convert(S, U[i, j])
+                end
+                copyto!(Us, Utmp)
+            else
+                copyto!(Us, U)
+            end
+            mul!(Bdst, Vsrc, Us)
+        else
+            Us = view(dUbuf, 1:m, 1:n)
+            @inbounds for j in 1:n, i in 1:m
+                Us[i, j] = convert(S, U[i, j])
+            end
+            mul!(Bdst, Vsrc, Us)
+        end
+        copyto!(view(b.data, :, 1:n), Bdst)
+        return b
     end
     buf = _ensure_buf!(b)
     Vsrc = view(b.data, :, 1:m)

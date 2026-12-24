@@ -56,6 +56,19 @@ using KrylovKit:
         @test (@allocated rank1update!(b, v, x, T(0.5), T(0.9))) == 0
         @test (@allocated basistransform!(b, U)) == 0
         @test (@allocated rmul!(b, G)) == 0
+
+        # NB3: mixed-eltype real U on complex basis allocates 0 B warm
+        if T <: Complex
+            U_real = Matrix(qr(randn(real(T), k, k)).Q)
+            basistransform!(b, U_real) # warm up dUbuf
+            @test (@allocated basistransform!(b, U_real)) == 0
+        end
+
+        # NB6: _dropfirst! on StridedBasis allocates 0 B warm (no owned copy)
+        KrylovKit._dropfirst!(b)
+        push!(b, v)
+        @test (@allocated KrylovKit._dropfirst!(b)) == 0
+        push!(b, v)
     end
 end
 

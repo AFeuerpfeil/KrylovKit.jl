@@ -76,7 +76,9 @@ function _real_nonsym_complex_eigs(m::Int)
 end
 
 @testset "StridedBasis traits, zero-offset & Array{S,N} round-trip" begin
-    @test is_threadsafe_basis(StridedBasis(zeros(4, 2), 0, zeros(4)))
+    b_ts = StridedBasis(zeros(4, 2), 0, zeros(4))
+    @test is_threadsafe_basis(b_ts)
+    @test is_threadsafe_basis(typeof(b_ts))
 
     # 1D Vector
     v = randn(16)
@@ -119,9 +121,10 @@ end
     @test size(b3[1]) == (2, 3, 4)
     @test b3[1] == A3
 
-    # Fallbacks for unsupported vector types
+    # Fallbacks for unsupported vector types (incl. non-isbitstype e.g. BigFloat)
     @test flatstorage((randn(3), randn(3))) === nothing
     @test allocate_basis(StridedBasisSpec(), (randn(3), randn(3)), 4) isa OrthonormalBasis
+    @test allocate_basis(StridedBasisSpec(), BigFloat[1, 2, 3], 4) isa OrthonormalBasis{Vector{BigFloat}}
     ip(x, y) = dot(x, y)
     @test allocate_basis(StridedBasisSpec(), InnerProductVec(randn(4), ip), 4) isa OrthonormalBasis
     @test allocate_basis(StridedBasisSpec(), VectorInterface.MinimalSVec(randn(4)), 4) isa OrthonormalBasis
@@ -142,7 +145,22 @@ end
         push!(b, v)
     end
     @test length(b) == 5
-    @test_throws Exception push!(b, randn(m)) # capacity overflow
+    @test_throws ArgumentError push!(b, randn(m)) # capacity overflow
+    try
+        push!(b, randn(m))
+        @test false
+    catch e
+        msg = sprint(showerror, e)
+        @test occursin("maxdim", msg)
+    end
+    try
+        pushscaled!(b, randn(m), 0.5)
+        @test false
+    catch e
+        @test e isa ArgumentError
+        msg = sprint(showerror, e)
+        @test occursin("maxdim", msg)
+    end
     @test_throws ArgumentError resize!(b, 6)  # shrink-only
 
     # Mismatched push!/setindex! rejected
@@ -198,7 +216,7 @@ end
     end
     @test length(b5) == 0
 
-    # keepvecs = false allocates maxdim = 2 (R-MEM NB)
+    # keepvecs = false allocates maxdim = 2 for LanczosIterator (R-MEM NB)
     A = randn(m, m); A = (A + A') / 2
     it_nokv = LanczosIterator(A, randn(m), mgs, false; basis = spec, maxdim = m)
     f_nokv = initialize(it_nokv; verbosity = SILENT_LEVEL)
@@ -208,6 +226,18 @@ end
         expand!(it_nokv, f_nokv; verbosity = SILENT_LEVEL)
     end
     @test length(f_nokv.V) == 1
+
+    # GKLIterator keepvecs = false never drops vectors, so maxdim must stay iter.maxdim (B1)
+    A_rect = randn(m + 2, m)
+    it_gkl_nokv = GKLIterator(A_rect, randn(m + 2), mgs, false; basis = spec, maxdim = m)
+    f_gkl_nokv = initialize(it_gkl_nokv; verbosity = SILENT_LEVEL)
+    @test f_gkl_nokv.U isa StridedBasis && f_gkl_nokv.U.maxdim == m
+    @test f_gkl_nokv.V isa StridedBasis && f_gkl_nokv.V.maxdim == m
+    for _ in 1:4
+        expand!(it_gkl_nokv, f_gkl_nokv; verbosity = SILENT_LEVEL)
+    end
+    @test length(f_gkl_nokv) == 5
+    @test length(f_gkl_nokv.U) == 5 && length(f_gkl_nokv.V) == 5
 end
 
 @testset "StridedBasis kernels: length(r)==0, NaN hard-zero, rectangular basistransform!, Givens, Householder" begin
@@ -269,6 +299,20 @@ end
         basistransform!(b_rect, U_rect)
         @test length(b_rect) == 7 # MUST stay 7, not shrink to 4
         @test b_rect.data[:, 1:4] ≈ Q_rect * U_rect
+
+        # Mixed-eltype basistransform!: real U on complex basis stays on BLAS-3 path (NB3)
+        if T <: Complex
+            b_rc = allocate_basis(StridedBasisSpec(), zeros(T, m), 8)
+            Q_rc = Matrix(qr(randn(T, m, 6)).Q)
+            for j in 1:6
+                push!(b_rc, Q_rc[:, j])
+            end
+            U_real = Matrix(qr(randn(real(T), 6, 4)).Q)
+            basistransform!(b_rc, U_real)
+            @test length(b_rc) == 6
+            @test b_rc.data[:, 1:4] ≈ Q_rc * U_real
+            @test b_rc.dUbuf !== nothing
+        end
 
         # rmul! Givens matches KrylovKit convention (q1′ = c*q1 - conj(s)*q2, q2′ = s*q1 + c*q2)
         c_g = real(T)(0.6)

@@ -172,6 +172,10 @@ end
     it3 = @inferred LanczosIterator(A, x0, orth)
     @test it3.basis === OrthonormalBasisSpec()
     @test it3.maxdim == KrylovDefaults.krylovdim[]
+    # partially-parameterized 3-param compat shim (fdc8803)
+    it3p = @inferred LanczosIterator{typeof(A), typeof(x0), typeof(orth)}(A, x0, orth, true)
+    @test it3p.basis === OrthonormalBasisSpec() && it3p.maxdim == KrylovDefaults.krylovdim[]
+    @test it3p.keepvecs === true
     # full 6-arg unparameterized outer ctor
     it6 = @inferred LanczosIterator(A, x0, orth, true, custom, 15)
     @test it6.basis === custom && it6.maxdim == 15
@@ -183,18 +187,25 @@ end
     @test ia.basis === custom && ia.maxdim == 16
     ia5 = @inferred ArnoldiIterator(A, x0, orth, custom, 16)
     @test ia5.basis === custom && ia5.maxdim == 16
+    ia3p = @inferred ArnoldiIterator{typeof(A), typeof(x0), typeof(orth)}(A, x0, orth)
+    @test ia3p.basis === OrthonormalBasisSpec() && ia3p.maxdim == KrylovDefaults.krylovdim[]
 
     # BlockLanczosIterator
     ib = @inferred BlockLanczosIterator(A, bx0, 18, orth, 1.0e-12; basis = custom)
     @test ib.basis === custom && ib.maxdim == 18
     ib6 = @inferred BlockLanczosIterator(A, bx0, 18, orth, 1.0e-12, custom)
     @test ib6.basis === custom && ib6.maxdim == 18
+    ib4p = @inferred BlockLanczosIterator{typeof(A), eltype(bx0.vec), typeof(orth), Float64}(A, bx0, 18, orth, 1.0e-12)
+    @test ib4p.basis === OrthonormalBasisSpec() && ib4p.maxdim == 18 && ib4p.qr_tol == 1.0e-12
 
     # GKLIterator
     ig = @inferred GKLIterator(A, x0, orth, true; basis = custom, maxdim = 14)
     @test ig.basis === custom && ig.maxdim == 14
     ig6 = @inferred GKLIterator(A, x0, orth, true, custom, 14)
     @test ig6.basis === custom && ig6.maxdim == 14
+    ig3p = @inferred GKLIterator{typeof(A), typeof(x0), typeof(orth)}(A, x0, orth, true)
+    @test ig3p.basis === OrthonormalBasisSpec() && ig3p.maxdim == KrylovDefaults.krylovdim[]
+    @test ig3p.keepvecs === true
 
     # BiArnoldiIterator (incl. 5-arg positional)
     iba = @inferred BiArnoldiIterator(A, x0, x0, orth; basis = custom, maxdim = 14)
