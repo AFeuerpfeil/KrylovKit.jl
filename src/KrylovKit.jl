@@ -39,8 +39,7 @@ export LanczosIterator, BlockLanczosIterator, ArnoldiIterator, GKLIterator, BiAr
 export CG, GMRES, BiCGStab, Lanczos, BlockLanczos, Arnoldi, GKL, GolubYe, LSMR, BiArnoldi
 export KrylovDefaults, EigSorter
 export RecursiveVec, InnerProductVec, Block
-export AbstractBasisSpec, OrthonormalBasisSpec
-# S5 will add: export StridedBasisSpec
+export AbstractBasisSpec, OrthonormalBasisSpec, StridedBasisSpec
 
 # Multithreading
 const _NTHREADS = Ref(1)
@@ -169,7 +168,6 @@ include("algorithms.jl")
 
 # OrthonormalBasis, orthogonalization and orthonormalization methods
 include("orthonormal.jl")
-# S5 will add: include("stridedbasis.jl")
 
 # Dense linear algebra structures and functions used in the algorithms below
 include("dense/givens.jl")
@@ -181,6 +179,7 @@ include("dense/reflector.jl")
 include("factorizations/krylov.jl")
 include("factorizations/lanczos.jl")
 include("factorizations/blocklanczos.jl")
+include("stridedbasis.jl")
 include("factorizations/arnoldi.jl")
 include("factorizations/biarnoldi.jl")
 include("factorizations/gkl.jl")
