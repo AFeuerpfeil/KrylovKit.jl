@@ -1,8 +1,8 @@
 # Pluggable Krylov Basis Interface
 
-Status: **FROZEN DESIGN SPECIFICATION** (baseline: `KrylovKit.jl` v0.10.5, commit `fdc8803`, Julia ≥ 1.10).
+Status: **FROZEN DESIGN SPECIFICATION** (baseline: `KrylovKit.jl` v0.10.5, commit `fdc8803`; target fork version `0.10.6`, Julia ≥ 1.10).
 
-This document specifies the pluggable `Basis{T}` interface, algorithm threading, allocation hooks, performance kernels, the built-in contiguous `StridedBasis`, hazard fixes, test plan, and parallel implementation shards for `KrylovKit.jl`.
+This document specifies the pluggable `Basis{T}` interface, algorithm threading, allocation hooks, performance kernels, the built-in contiguous `StridedBasis`, hazard fixes, test plan, parallel implementation shards, and downstream waves `T`/`M`/`W` for `KrylovKit.jl`.
 
 All line citations below refer to commit `fdc8803`.
 
@@ -33,9 +33,9 @@ With the default `basis = KrylovDefaults.basis` (`OrthonormalBasisSpec()`):
 
 1. **Bit-identical numerical output**: For every solver (`eigsolve`, `schursolve`, `realeigsolve`, `bieigsolve`, `geneigsolve`, `svdsolve`, `linsolve`, `reallinsolve`, `lssolve`, `reallssolve`, `exponentiate`, `expintegrator`) and every iterator (`LanczosIterator`, `BlockLanczosIterator`, `ArnoldiIterator`, `GKLIterator`, `BiArnoldiIterator`), results on `OrthonormalBasisSpec()` MUST match commit `fdc8803` bit-for-bit (`===` for scalars and `all(a .=== b)` for arrays, given the same RNG seed and `JULIA_NUM_THREADS=1`).
    - Rationale: `OrthonormalBasis` keeps the exact same `Vector{T}` backing and floating-point summation order in `project!!`, `unproject!!`, `rank1update!`, `basistransform!`, `orthogonalize!!`, and `rmul!`.
-   - Permitted exception: **only** explicit bug fixes in §7 items 1 and 5 (`gkl.jl:228` missing write-back and `prevpow` `DomainError` for `n > 4096`), plus §7 item 8 (routing manual `add!!`/`inner` loops through `unproject!!`/`project!!`) **only** when `JULIA_NUM_THREADS > 1` (different summation order vs threaded kernels / BLAS `axpy`). `bit_identity.jl` runs at `JULIA_NUM_THREADS = 1`, where `OrthonormalBasis` MUST remain bit-identical (including §7 item 8, because the single-threaded generic `project!!`/`unproject!!` loops preserve the exact summation order). Note: `lanczos.jl:331-335,368-372` and `golubye.jl:235-239,274-278` are **NOT** exceptions — overwriting `s` is intentional (see §7 item 10 and OQ-6).
-2. **Zero allocation regression**: Warm-path `@allocated` for `LanczosIterator`/`ArnoldiIterator` `expand!`, `shrink!`, `initialize!`, and `eigsolve`/`linsolve`/`svdsolve` with `OrthonormalBasisSpec()` MUST be `<=` commit `fdc8803` on the same Julia version and thread count. Preallocating with `allocate_basis(OrthonormalBasisSpec(), v, maxdim)` calls `sizehint!(Vector{T}(), maxdim)` up front, which may strictly *reduce* allocations.
-3. **Verification method**: Capture reference outputs (`vals`, `vecs`, `info.normres`, `info.numiter`, `info.numops`, and `@allocated` baselines) at `fdc8803` in `test/basis/bit_identity.jl` (or compare via a fixed-seed snapshot matrix generated on `fdc8803`), run on `cloudtop-2` under `JULIA_NUM_THREADS=1` (bit-identity gate; `OrthonormalBasis` must match bit-for-bit except §7 items 1 and 5). Multi-threaded runs (`JULIA_NUM_THREADS=4`) test thread-safety and tolerance equivalence (not strict bit-identity for §7 item 8 manual loops).
+   - Permitted exception: **only** explicit bug fixes in §7 items 1 and 5 (`gkl.jl:228` missing write-back and `prevpow` `DomainError` for `n > 4096`), plus §7 item 8 (routing manual `add!!`/`inner` loops through `unproject!!`/`project!!`) **only** when `JULIA_NUM_THREADS > 1` (different summation order vs threaded kernels / BLAS `axpy`). `biarnoldi.jl:352` (`MM[L + 1, i] = inner(W[L + 1], V[i])`) is kept as an explicit manual loop (NOT converted to `conj!(project!!(...))`) so it remains bit-identical even against `zdotc` FMA pairing differences (R-NUM5). `gkl.jl:228` changes numerics only for out-of-place / copy-in vectors; `prevpow` changes behavior only for `n > 4096` (previously `DomainError`). `lsmr.jl:81,87` (`view(Vv, 1:length(V))` and `if length(V) < K`) is bit-identical on normal runs and prevents `DimensionMismatch`/`BoundsError` after early `α <= tol` or `β <= tol` (R-NUM4). `bit_identity.jl` runs at `JULIA_NUM_THREADS = 1`, where `OrthonormalBasis` MUST remain bit-identical. Note: `lanczos.jl:331-335,368-372` and `golubye.jl:235-239,274-278` are **NOT** exceptions — overwriting `s` is intentional and those MGS loops stay untouched (see §7 item 10, R-NUM1, and OQ-6).
+2. **Zero allocation regression**: Warm-path `@allocated` for `LanczosIterator`/`ArnoldiIterator` `expand!`, `shrink!`, `initialize!`, and `eigsolve`/`linsolve`/`svdsolve` with `OrthonormalBasisSpec()` MUST be `<=` commit `fdc8803` on the same Julia version and thread count (measure after warm-up — R-INT11). Preallocating with `allocate_basis(OrthonormalBasisSpec(), v, maxdim)` calls `sizehint!(Vector{T}(), maxdim)` up front, which may strictly *reduce* allocations.
+3. **Verification method**: Generate reference snapshots from a clean `fdc8803` worktree on `cloudtop-2` at **1 thread** (`JULIA_NUM_THREADS=1`, `JULIA_NO_SYSIMAGE=1`) as plain-text hex (`reinterpret(UInt64, x)`) plus `VERSION` and BLAS config metadata in `test/basis/snapshots_fdc8803.jl` (R-INT11). `bit_identity.jl` asserts are guarded by `get_num_threads() == 1` (or wrapped in `disable_threads()` with `try`/`finally`), checking `vals`, `vecs`, `info.normres`, `info.numiter`, `info.numops`, and warmed `@allocated` baselines. Multi-threaded runs (`JULIA_NUM_THREADS=4`, asserting `Threads.nthreads() == 4` at the start of the 4-thread gate — R-INT11 NB) test thread-safety and tolerance equivalence (not strict bit-identity for §7 item 8 manual loops).
 4. **Type stability & ambiguities**: All new constructors, `allocate_basis`, and hot-path kernels remain `@inferred`-clean. `Aqua.test_all(KrylovKit; ambiguities = false)` and `Aqua.test_ambiguities([KrylovKit, Base, Core]; exclude = [Base.:(==)])` pass (`test/aqua.jl:2-4`), and downstream `Test.detect_ambiguities(MPSKit, KrylovKit)` MUST remain empty.
 
 ---
@@ -84,9 +84,14 @@ end
 
 `KrylovDefaults.basis` is a `const` singleton (mirroring `KrylovDefaults.orth`, **not** a `Ref`), keeping kwarg constructors type-stable.
 
+**Load order (R-INT1)**: `AbstractBasisSpec` and `OrthonormalBasisSpec` MUST be defined in a new file **`src/basisspec.jl`** (owned by **S1**) included **before** `include("algorithms.jl")` (`src/KrylovKit.jl:163`), because `KrylovDefaults.basis = KrylovKit.OrthonormalBasisSpec()` and the 8 algorithm structs in `src/algorithms.jl` reference `AbstractBasisSpec`/`OrthonormalBasisSpec` at module load time. `allocate_basis(::OrthonormalBasisSpec, v, maxdim)` remains in `src/orthonormal.jl`.
+
 Exports added to `src/KrylovKit.jl`:
 - In **S1**: `AbstractBasisSpec`, `OrthonormalBasisSpec` only.
 - In **S5** (when `StridedBasis` lands): `StridedBasisSpec`.
+
+> **`src/deprecated.jl` untouched (R-NUM NB)**: Leave `src/deprecated.jl` unchanged.
+> **Aqua arities (R-NUM NB)**: Keep all positional and kwarg constructor arities strictly distinct so `Aqua.test_ambiguities` remains clean.
 
 To match `src/KrylovKit.jl:30-42` (where `Basis` and `OrthonormalBasis` are not exported), `Basis`, `OrthonormalBasis`, `StridedBasis`, `allocate_basis`, `flatstorage`, `flatcompatible`, `wrapflat`, `innerweights`, `flatalloc`, and `copy_factorization` stay qualified in the `KrylovKit` namespace. See Open Question OQ-1.
 
@@ -183,7 +188,7 @@ Each default `alg_rrule = Arnoldi(; ...)` construction MUST add `basis = alg.bas
 | `ArnoldiIterator` | `(operator, x₀, orth)` (`arnoldi.jl:111-116`) | `(operator::F, x₀::T, orth::O, basis::B, maxdim::Int)`<br>Compat: `ArnoldiIterator(f, x₀, orth = KrylovDefaults.orth; basis = KrylovDefaults.basis, maxdim = KrylovDefaults.krylovdim[])` + full 5-arg positional (no inner ctor, so Julia generates it automatically). |
 | `BlockLanczosIterator` | `(operator, x₀, maxdim, orth, qr_tol)` (`blocklanczos.jl:135-158`) | `(operator::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S, basis::B)`<br>Compat: `BlockLanczosIterator(f, x₀, maxdim, orth = KrylovDefaults.orth, qr_tol = KrylovDefaults.tol[]; basis = KrylovDefaults.basis)`.<br>**Explicit unparameterized full-arity outer ctor (S3)**: `BlockLanczosIterator(f::F, x₀::Block{T}, maxdim::Int, orth::O, qr_tol::S, basis::B) where {F, T, O<:Orthogonalizer, S<:Real, B<:AbstractBasisSpec} = BlockLanczosIterator{F,T,O,S,B}(f, x₀, maxdim, orth, qr_tol, basis)`. |
 | `GKLIterator` | `(operator, u₀, orth, keepvecs)` (`gkl.jl:146-164`) | `(operator::F, u₀::TU, orth::O, keepvecs::Bool, basis::B, maxdim::Int)`<br>Compat: `GKLIterator(f, u₀, orth = KrylovDefaults.orth, keepvecs = true; basis = KrylovDefaults.basis, maxdim = KrylovDefaults.krylovdim[])`.<br>**Explicit unparameterized full-arity outer ctor (S3)**: `GKLIterator(f::F, u₀::TU, orth::O, keepvecs::Bool, basis::B, maxdim::Int) where {F, TU, O<:Orthogonalizer, B<:AbstractBasisSpec} = GKLIterator{F,TU,O,B}(f, u₀, orth, keepvecs, basis, maxdim)`. |
-| `BiArnoldiIterator` | `(iterVH, iterWK)` (`biarnoldi.jl:21-36`) | Unchanged fields (carries `basis` & `maxdim` inside `iterVH`, `iterWK`).<br>Compat: `BiArnoldiIterator(f, v₀, w₀ = v₀, orth = KrylovDefaults.orth; basis = KrylovDefaults.basis, maxdim = KrylovDefaults.krylovdim[])` and 5-arg positional `(f, v₀, w₀, orth1, orth2; basis = ..., maxdim = ...)`. |
+| `BiArnoldiIterator` | `(iterVH, iterWK)` (`biarnoldi.jl:21-36`) | Unchanged fields (carries `basis` & `maxdim` inside `iterVH`, `iterWK`).<br>Compat: `BiArnoldiIterator(f, v₀, w₀ = v₀, orth = KrylovDefaults.orth; basis = KrylovDefaults.basis, maxdim = KrylovDefaults.krylovdim[])` and 5-arg positional `(f, v₀, w₀, orth1, orth2; basis = ..., maxdim = ...)` kept intact (R-NUM NB). |
 
 > **Capacity hint on standalone iterators**: When a user iterates `LanczosIterator(A, x₀; basis = MyBasisSpec(), maxdim = 50)` directly, `maxdim` tells `allocate_basis` how many slots to preallocate. If `maxdim` is left at the default (`KrylovDefaults.krylovdim[]`) and the user exceeds it, a fixed-capacity basis throws an error (see §4.1), while `OrthonormalBasis` grows dynamically as before. For `expand!` inside `GMRES`, callers MUST pass `maxdim = krylovdim + 1` (not `krylovdim`).
 
@@ -256,7 +261,7 @@ Rules:
 | `GKL` (`svdsolve`) | `TU`, `TV` (two bases) | `krylovdim` | `U[keep + 1]` with `keep < krylovdim` (`src/eigsolve/svdsolve.jl:247`). |
 | `GMRES` & `GMRES-DR` (`linsolve`) | `T` | **`krylovdim + 1`** | `push!(V, scale!!(w, 1/normres(fact)))` at `src/linsolve/gmres.jl:113` and `gmres.jl:240` happens when `k == krylovdim`! **Fixes off-by-one bug at `src/linsolve/gmres.jl:44` (`sizehint!(fact, alg.krylovdim)` → `alg.krylovdim + 1`).** |
 | `GolubYe` (`geneigsolve`) | `T` (plus `BV::Vector{T}`) | **`krylovdim + 1`** | Appends LOPCG correction `vold` at `K == krylovdim - converged` (`src/eigsolve/golubye.jl:33-34,58-73`), matching existing `sizehint!(V, krylovdim + 1)`. |
-| `LSMR` (`lssolve`) | `T` | `krylovdim` | Ring buffer of length `K = alg.krylovdim`: `V[mod1(numiter + 1, K)] = v` (`src/lssolve/lsmr.jl:86-91`). **Edge case**: if early `α <= tol` skips `push!(V, v)` at `numiter < K`, then `length(V)` can stay `< K` while a later step with `numiter >= K` writes `V[mod1(numiter + 1, K)]` out of bounds of `1:length(V)` (existing `OrthonormalBasis` behavior; keep guarded/noted for fixed-capacity bases). |
+| `LSMR` (`lssolve`) | `T` | `krylovdim` | Ring buffer of length `K = alg.krylovdim`: `V[mod1(numiter + 1, K)] = v` (`src/lssolve/lsmr.jl:86-91`). **Fix (R-NUM4)**: guard `src/lssolve/lsmr.jl:81` to `orthogonalize!!(v, V, view(Vv, 1:length(V)), alg.orth)` and `lsmr.jl:87` to `if length(V) < K` (instead of `numiter < K`), fixing `DimensionMismatch`/`BoundsError` after an early `α <= tol` or `β <= tol` while remaining bit-identical on normal runs. |
 | `BlockLanczos` (`eigsolve`) | `T` | **`krylovdim + bs`** | Already passed as `maxdim = krylovdim + bs` at `src/eigsolve/blocklanczos.jl:20`. (`R_new` at line 95 stays `OrthonormalBasis`.) |
 
 ### 3.4 Exact `allocate_basis` Call-Site List
@@ -264,9 +269,9 @@ Rules:
 | File | Line | Allocation Today | Replacement |
 | :--- | :--- | :--- | :--- |
 | `src/factorizations/arnoldi.jl` | `169` | `V = OrthonormalBasis([v])` | `V = allocate_basis(iter.basis, v, iter.maxdim); push!(V, v)` |
-| `src/factorizations/lanczos.jl` | `215` | `V = OrthonormalBasis([v])` | `V = allocate_basis(iter.basis, v, iter.maxdim); push!(V, v)` |
+| `src/factorizations/lanczos.jl` | `215` | `V = OrthonormalBasis([v])` | `V = allocate_basis(iter.basis, v, iter.keepvecs ? iter.maxdim : 2); push!(V, v)` *(R-MEM NB: `keepvecs = false` allocates `maxdim = 2`)* |
 | `src/factorizations/blocklanczos.jl` | `178` | `V = OrthonormalBasis(X₁.vec)` | `V = allocate_basis(iter.basis, first(X₁), iter.maxdim); push!(V, X₁)` |
-| `src/factorizations/gkl.jl` | `206-207` | `U = OrthonormalBasis([u])`<br>`V = OrthonormalBasis([v])` | `U = allocate_basis(iter.basis, u, iter.maxdim); push!(U, u)`<br>`V = allocate_basis(iter.basis, v, iter.maxdim); push!(V, v)` |
+| `src/factorizations/gkl.jl` | `206-207` | `U = OrthonormalBasis([u])`<br>`V = OrthonormalBasis([v])` | `U = allocate_basis(iter.basis, u, iter.keepvecs ? iter.maxdim : 2); push!(U, u)`<br>`V = allocate_basis(iter.basis, v, iter.keepvecs ? iter.maxdim : 2); push!(V, v)` *(R-MEM NB: `keepvecs = false` allocates `maxdim = 2`)* |
 | `src/eigsolve/golubye.jl` | `31` | `V = OrthonormalBasis([v])` | `V = allocate_basis(alg.basis, v, krylovdim + 1); push!(V, v)` (`BV` stays `Vector{typeof(bv)}`) |
 | `src/lssolve/lsmr.jl` | `33` | `V = OrthonormalBasis([v])` | `V = allocate_basis(alg.basis, v, alg.krylovdim); push!(V, v)` |
 | `src/eigsolve/blocklanczos.jl` | `95` | `R_new = OrthonormalBasis(fact.R.vec[1:bs_R])` | **Unchanged** (temp residual block wrapper; D2). |
@@ -291,16 +296,25 @@ Any concrete subtype `MyBasis{T} <: Basis{T}` MUST implement these methods:
 | Method | Signature | Semantics & Aliasing Contract |
 | :--- | :--- | :--- |
 | `length` | `Base.length(b::MyBasis)::Int` | Current number of stored vectors (`0 <= length(b) <= capacity`). |
-| `getindex` | `Base.getindex(b::MyBasis{T}, i::Integer)::T` | Return vector at 1-based slot `i`. **Copy-in / view-backed contract**: the returned object MUST remain valid until the next mutation of slot `i` (e.g., `setindex!(b, v, i)`, `pop!`, `popfirst!`, `resize!`, `empty!`). **MUST be safe with ≥ 2 slots live simultaneously** (e.g., `lanczosrecurrence` holds `V[end]` and `V[end - 1]` simultaneously; `rmul!(b, ::Givens)` holds `b[G.i1]` and `b[G.i2]`). |
+| `getindex` | `Base.getindex(b::MyBasis{T}, i::Integer)::T` | Return vector at 1-based slot `i`. **Copy-in / view-backed contract**: the returned object MUST remain valid until the next mutation of slot `i` (e.g., `setindex!(b, v, i)`, `pop!`, `popfirst!`, `resize!`, `empty!`). **MUST be safe with ≥ 2 slots live simultaneously** for single-vector algorithms (`lanczosrecurrence` holds `V[end]` and `V[end - 1]`; `rmul!(b, ::Givens)` holds `b[G.i1]` and `b[G.i2]`), and **≥ `2 * bs_max` slots live simultaneously** for `BlockLanczos` (R-MEM3: `block_lanczosrecurrence` at `src/factorizations/blocklanczos.jl:248-259` holds `bs` vectors of `X` plus `bs_prev` vectors of `Xprev` live simultaneously). Small-pool bases with fewer than `2 * bs_max` slots MUST return copies. |
 | `setindex!` | `Base.setindex!(b::MyBasis{T}, v::T, i::Integer)` | Store `v` at slot `i` (`1 <= i <= length(b)`). **Copy-in allowed**: callers MUST NOT rely on subsequent mutation of `v` being reflected in `b[i]`, nor vice versa. Return `b` (matching `Base.setindex!`). *(Note: argument order is `(b, v, i)` — fixes swapped arg names at `src/orthonormal.jl:42`!)* |
 | `push!` | `Base.push!(b::MyBasis{T}, v::T)` | Append `v` at slot `length(b) + 1`, mutating `b` in place. Copy-in allowed. Return `b` (callers ignore return value, but returning `b` matches `Base`). **Capacity overflow**: throw `ArgumentError` or `BoundsError` (for fixed-capacity bases) or grow (for dynamic bases like `OrthonormalBasis`). |
 | `pop!` | `Base.pop!(b::MyBasis{T})::T` | Remove and return the last vector as an **OWNED** vector (MUST remain valid after subsequent mutations/slot reuse of `b`, because `shrink!` does `r = pop!(V); ...; state.r = scale!!(r, β)` at `lanczos.jl:281,289`, `arnoldi.jl:227,234`, `gkl.jl:281,289`). Must NOT alias internal reusable slot memory. |
 | `empty!` | `Base.empty!(b::MyBasis)` | Remove all vectors (`length(b) == 0`), preserving allocated capacity if applicable. Return `b`. |
 | `resize!` | `Base.resize!(b::MyBasis, k::Int)` | **Shrink-only** in KrylovKit (`k <= length(b)`). Throw `ArgumentError` if `k > length(b)` for fixed-capacity bases (or behave as `Vector` for `OrthonormalBasis`). Return `b`. |
-| `popfirst!` | `Base.popfirst!(b::MyBasis{T})::T` | Remove and return the first vector as an owned vector. **Only called by `LanczosIterator(keepvecs = false)`** (`src/factorizations/lanczos.jl:264`). Bases that do not support `popfirst!` may throw an informative error if `keepvecs = false` is used. |
+| `popfirst!` | `Base.popfirst!(b::MyBasis{T})::T` | Remove and return the first vector as an owned vector. **Only called by `LanczosIterator(keepvecs = false)`** (`src/factorizations/lanczos.jl:264`). On `StridedBasis`, `popfirst!` **invalidates all outstanding views** (R-MEM4). When `keepvecs = false`, callers allocate `maxdim = 2` (R-MEM NB). Bases that do not support `popfirst!` may throw an informative error if `keepvecs = false` is used. |
 | `sizehint!` | `Base.sizehint!(b::MyBasis, n::Int)` | Reserve capacity for at least `n` vectors; return `b`. Default fallback on `Basis` is a no-op returning `b`. |
 
 > **`OrthonormalBasis` range indexing (NB-1)**: Keep the **untyped** `Base.getindex(b::OrthonormalBasis, i) = getindex(b.basis, i)` in `src/orthonormal.jl:41` — range indexing on `OrthonormalBasis` is used directly in `test/factorize.jl:388` (`V0 = fact.V[1:k]`). Only *custom* `Basis{T}` subtypes are exempt from implementing range `getindex`: in `src/factorizations/blocklanczos.jl:248,252`, replace `V[(k - bs + 1):k]` and `V[(k - bs_prev - bs + 1):(k - bs)]` with `[V[i] for i in ...]` (or `Block([V[i] for i in ...])`) so custom bases do **not** need range `getindex`.
+
+> **All 19 recurrence helpers generalized from `::OrthonormalBasis` to `::Basis` (R-NUM1)**:
+> - **S3** (13 helpers):
+>   - `lanczosrecurrence` × 6 (`src/factorizations/lanczos.jl:295,304,313,325,339,357`)
+>   - `arnoldirecurrence!!` × 1 (`src/factorizations/arnoldi.jl:239`)
+>   - `block_lanczosrecurrence` × 1 (`src/factorizations/blocklanczos.jl:242`)
+>   - `gklrecurrence` × 5 (`src/factorizations/gkl.jl:294,308,324,347,374`, both `U::Basis` and `V::Basis`)
+> - **S4** (6 helpers):
+>   - `golubyerecurrence` × 6 (`src/eigsolve/golubye.jl:194,205,215,228,243,262`)
 
 > **`push!(V::Basis{T}, b::Block{T})`**: Provided as a generic fallback on `Basis{T}` looping `push!(V, b[i])` for `i in 1:length(b)`.
 
@@ -361,7 +375,7 @@ These optional hooks eliminate wasted read-before-write or temporary allocations
 | `truncate!` | `truncate!(b::Basis, k::Int) -> b` | `while length(b) > k; pop!(b); end; return b` *(Note: for `OrthonormalBasis`, `resize!(b.basis, k)` is even cheaper; check exact buffer reuse!)* | `lanczos.jl:229-231,278-281`, `arnoldi.jl:182-184,224-227`, `gkl.jl:221-223,276-281`, `eigsolve/blocklanczos.jl:100-103` |
 | `setscaled!` | `setscaled!(b::Basis{T}, i::Int, x, α::Number) -> b` | `b[i] = scale!!(b[i], x, α); return b` | `lanczos.jl:235`, `arnoldi.jl:187`, `gkl.jl:228` *(fixes missing write-back!)* |
 | `pushscaled!` | `pushscaled!(b::Basis{T}, r, α::Number) -> b` | `push!(b, scale!!(r, α)); return b` (for `lanczos`/`gkl`/`gmres`) — or `push!(b, scale(r, α))` when `r` must not be aliased (`arnoldi.jl:209`). Add `outplace::Val{B}` or document `pushscaled!(b, r, α)` borrows `r` read-only and copies scaled result into a new slot; `pushscaled!!(b, r, α)` may mutate `r`. | `arnoldi.jl:209`, `gmres.jl:113,240`, `lanczos.jl:257`, `gkl.jl:254` |
-| `copy_basis` | `copy_basis(b::Basis) -> Basis` | `deepcopy(b)` | Called via `copy_factorization(state)` inside `Base.iterate` of `ArnoldiIterator` (`arnoldi.jl:130`), `LanczosIterator` (`lanczos.jl:167`), `GKLIterator` (`gkl.jl:178`), and `BiArnoldiIterator` (`biarnoldi.jl:50`). See **B-4** below and §7 item 7. |
+| `copy_basis` | `copy_basis(b::Basis) -> Basis` | `deepcopy(b)` *(explicit override required for `StridedBasis` — R-MEM2: fresh `flatalloc`, copy cols `1:k`, rebuild `colvecs`, share `proto`/`weights`, set scratch buffers to `nothing`; same semantics in `Base.deepcopy_internal`)* | Called via `copy_factorization(state)` inside `Base.iterate` of `ArnoldiIterator` (`arnoldi.jl:130`), `LanczosIterator` (`lanczos.jl:167`), `GKLIterator` (`gkl.jl:178`), and `BiArnoldiIterator` (`biarnoldi.jl:50`). See **B-4** below and §7 item 7. |
 
 > **`copy_factorization(state)` contract (B-4)**: S1 defines `copy_basis(b::Basis) = deepcopy(b)`. S3 adds `copy_factorization(state)` methods for all 4 iterator factorizations and changes `Base.iterate` in `ArnoldiIterator` (`arnoldi.jl:130`), `LanczosIterator` (`lanczos.jl:167`), `GKLIterator` (`gkl.jl:178`), and `BiArnoldiIterator` (`biarnoldi.jl:50`) from `expand!(iter, deepcopy(state))` to `expand!(iter, copy_factorization(state))`:
 > - `copy_factorization(state::LanczosFactorization) = LanczosFactorization(state.k, copy_basis(state.V), copy(state.αs), copy(state.βs), scale(state.r, One()))`
@@ -385,8 +399,11 @@ Replaces the single-argument `_use_multithreaded_array_kernel(y)` (`src/orthonor
     is_threadsafe_basis(b::Basis) -> Bool
     is_threadsafe_basis(::Type{<:Basis}) -> Bool
 
-Return `true` if concurrent reads `b[i]` from multiple Julia threads are safe (no shared
+Return `true` if concurrent `getindex` reads `b[i]` from multiple Julia threads are safe (no shared
 staging buffer, no non-atomic refcount/LRU mutation). Defaults to `false` for safety.
+Note (R-MEM7): `is_threadsafe_basis` means **concurrent `getindex` read-safe ONLY** (not concurrent
+mutation). Returns `false` for device matrices (`_is_device_matrix(b.data) == true`), where GPU
+`StridedBasis` runs single-task / single-stream.
 """
 is_threadsafe_basis(b::Basis) = is_threadsafe_basis(typeof(b))
 is_threadsafe_basis(::Type{<:Basis}) = false
@@ -429,32 +446,42 @@ Rules:
 struct StridedBasisSpec <: AbstractBasisSpec end
 
 mutable struct StridedBasis{
-    T, S <: Number, M <: AbstractMatrix{S}, P, W,
-    B <: AbstractVector{S}, D <: Union{Nothing, AbstractMatrix{S}},
+    T, S <: Number, M <: AbstractMatrix{S}, P,
+    W <: Union{Nothing, AbstractVector{<:Real}},
+    H <: AbstractVector{S},
+    B <: AbstractVector{S},
 } <: Basis{T}
     data::M                        # (n, maxdim) contiguous column storage
-    k::Int                         # active column count: 0 <= k <= size(data, 2)
+    k::Int                         # active column count: 0 <= k <= maxdim
+    maxdim::Int                    # capacity == size(data, 2)
     proto::P                       # prototype metadata for `wrapflat(proto, colview)`
-    weights::W                     # `nothing` (Euclidean) or metric weights on SAME device as `data`
-    buf::Union{Nothing, M}         # lazy (n, maxdim) scratch for `basistransform!` via `_ensure_buf!(b)`
-    wbuf::Union{Nothing, B}        # lazy length-n scratch for weighted projection `wx` (when `weights !== nothing`)
-    hbuf::B                        # preallocated length-`maxdim` vector for reorth / projection scratch (same device as `data`)
-    dhbuf::Union{Nothing, B}       # device-side length-`maxdim` staging buffer (CPU host `y`/`x` -> device `gemv`), or `nothing` on CPU
-    dUbuf::D                       # device-side `(maxdim, maxdim)` staging buffer (CPU host `U` -> device `gemm`), or `nothing` on CPU
+    colvecs::Vector{T}             # pre-cached length-`maxdim` wrapped column views (zero per-`getindex` alloc/finalizer — R-MEM1)
+    weights::W                     # `nothing` (Euclidean) or dense length-`n` real metric weights `real(S)` on SAME device as `data` (R-MEM5, NB)
+    hbuf::H                        # preallocated HOST length-`maxdim` vector for CPU-facing coefficients (R-MEM6)
+    wbuf::Union{Nothing, B}        # lazy device-homogeneous length-`n` scratch for weighted projection `wx` (when `weights !== nothing`)
+    buf::Union{Nothing, M}         # lazy device-homogeneous (n, maxdim) scratch for `basistransform!` via `_ensure_buf!(b)`
+    dhbuf::Union{Nothing, B}       # lazy device-side length-`maxdim` staging buffer (CPU host `y`/`x` -> device `gemv`), or `nothing` on CPU
+    dUbuf::Union{Nothing, M}       # lazy device-side `(maxdim, maxdim)` staging buffer (CPU host `U` -> device `gemm`), or `nothing` on CPU
 end
 ```
 
-**Struct field & type-stability justification (B-3)**:
-- **`buf::Union{Nothing, M}` with `_ensure_buf!(b)::M`** (chosen over `#undef`): avoids uninitialized-field segfaults/checks and keeps `Union{Nothing, M}` small-union optimized in Julia (2-type union, zero boxing). `_ensure_buf!(b)` checks `buf = b.buf; buf === nothing && (buf = similar(b.data); b.buf = buf); return buf`. Non-restarting solvers (`LanczosIterator`, `LSMR`) never allocate the second `(n, maxdim)` matrix.
+**Struct field, device-homogeneity & type-stability justification (B-3, R-MEM1, R-MEM5, R-MEM6)**:
+- **`colvecs::Vector{T}` (R-MEM1)**: Pre-allocated **once** in `allocate_basis` (length `maxdim`), holding one wrapped vector per column (`wrapflat(proto, view(data, :, j))`). `getindex(b, i)` simply returns `b.colvecs[i]` — **zero per-call allocation and zero finalizer churn**! Rebuilt in `copy_basis` / `Base.deepcopy_internal`.
+- **Device-homogeneous model (R-MEM6)**: `data`, `buf`, `wbuf`, `dhbuf`, and `dUbuf` ALL reside on the **same device**. Only `hbuf::H` lives on the host (for CPU-facing coefficient vectors returned or passed by KrylovKit). `dUbuf` is typed `Union{Nothing, M}` (same matrix type `M` as `data`).
+- **`buf::Union{Nothing, M}` with `_ensure_buf!(b)::M`** (chosen over `#undef`): avoids uninitialized-field segfaults/checks and keeps `Union{Nothing, M}` small-union optimized in Julia (2-type union, zero boxing). Non-restarting solvers (`LanczosIterator`, `LSMR`) never allocate the second `(n, maxdim)` matrix.
 - **`wbuf::Union{Nothing, B}`** (separate from `hbuf`): weighted projection computes `wx .= b.weights .* flatstorage(x)`, which has length `n` (vector dimension), **not** `maxdim`! `hbuf` remains strictly length `maxdim`. Lazily allocated via `_ensure_wbuf!(b)` only when `b.weights !== nothing`.
-- **Host ↔ device staging contract (B-3c)**: KrylovKit callers always pass **CPU** `y` to `project!!`, **CPU** coefficient vector `x` to `unproject!!`/`rank1update!`, **CPU** `U` to `basistransform!`, and **CPU** `Givens` scalars to `rmul!`. When `data` is a device array (detected generically via a helper trait `_is_device_matrix(data)::Bool`, default `false` in core and overridden to `true` for `CuMatrix` in `ext/KrylovKitCUDAExt.jl` — **no CUDA types in KrylovKit core!**):
+- **`weights::W` (R-MEM5, NB)**: Dense length-`n` real vector (`eltype <: Real`, typically `real(S)`); gap entries may be `0.0`. Kept as the normative `StridedBasis` contract (downstream `MPSKit` `HostStagedBasis`/`GPUKrylovVec` uses its own RLE `_KrylovBlockWeights` inside custom kernels). Zero-initialize padding in `data` when needed so `0.0 * NaN` cannot poison projections.
+- **`block_reorthogonalize!` scratch (R-MEM6, R-NUM NB)**: Uses local scratch allocation `(n, p)` / `(maxdim, p)` (or a future optional scratch helper) rather than adding an extra permanent matrix field to `StridedBasis`.
+- **Host ↔ device staging contract (B-3c, R-MEM7)**: KrylovKit callers always pass **CPU** `y` to `project!!`, **CPU** coefficient vector `x` to `unproject!!`/`rank1update!`, **CPU** `U` to `basistransform!`, and **CPU** `Givens` scalars to `rmul!`. When `data` is a device array (detected generically via a helper trait `_is_device_matrix(data)::Bool`, default `false` in core and overridden to `true` for `CuMatrix` in `ext/KrylovKitCUDAExt.jl` — unwrapping `SubArray`/`ReshapedArray`/`Adjoint`/`Transpose` via `parent` — R-MEM11; **no CUDA types in KrylovKit core!**):
   - `project!!`: runs device `gemv` into `dhbuf[1:length(r)]`, then `copyto!(y, view(dhbuf, 1:length(r)))` (device → host).
-  - `unproject!!` / `rank1update!`: `copyto!(view(dhbuf, 1:length(r)), x)` (host → device), then runs device `gemv` / `gerc!`.
+  - `unproject!!` / `rank1update!`: `copyto!(view(dhbuf, 1:length(r)), x)` (host → device), then runs device `gemv` / rank-1 update.
   - `basistransform!`: `m, n = size(U); dU = view(_ensure_dUbuf!(b), 1:m, 1:n); copyto!(dU, U)` (host → device), then runs device `gemm` into `_ensure_buf!(b)` and `copyto!` back into `data[:, 1:n]`.
-  - `innerweights(x)` **MUST** return weights on the **same device** as `flatstorage(x)` (if a downstream implementation returns CPU weights for a device vector, `allocate_basis` copies them once onto the device via `copyto!(similar(fv, eltype(w), length(w)), w)`).
-  - Note: actual `CuArray` / `cuBLAS` specifics live strictly in `ext/KrylovKitCUDAExt.jl`.
+  - `innerweights(x)` **MUST** return weights on the **same device** as `flatstorage(x)` (if a downstream implementation returns CPU weights for a device vector, `allocate_basis` copies them once onto the device via `copyto!(similar(fv, real(eltype(fv)), length(w)), w)`).
+  - Note: actual `CuArray` / `cuBLAS` specifics live strictly in `ext/KrylovKitCUDAExt.jl`, using **only CUDA public API** (`CuMatrix`, `copyto!`, `mul!`, `view`) so `[compat] CUDA = "5, 6"` holds (R-MEM11). An optional buffer-release helper may live in `KrylovKitCUDAExt`.
 
-`StridedBasis` has `is_threadsafe_basis(::Type{<:StridedBasis}) = true` for CPU `Matrix` (for `CuMatrix`, BLAS already runs on the GPU stream without Julia threads).
+`StridedBasis` has `is_threadsafe_basis(b::StridedBasis) = !_is_device_matrix(b.data)` (R-MEM7): `true` for CPU `Matrix` (meaning **concurrent `getindex` read-safe ONLY**), **`false` for device matrices** (`CuMatrix`), where GPU `StridedBasis` is strictly **single-task / single-stream**.
+- **BLAS oversubscription policy (R-MEM9)**: `StridedBasis` kernels NEVER spawn Julia threads (they only call `mul!` / sequential column loops) and NEVER mutate `BLAS.set_num_threads` globally. Callers running threaded outer loops over Krylov solves should set `BLAS.set_num_threads(1)` themselves.
+- **CUDA graph-capture note (R-MEM7)**: Downstream GPU callers (e.g. `MPSKit`) MUST NOT capture `project!!` or `_ensure_buf!` (lazy allocation / D2H sync) inside CUDA graph capture.
 
 ### 5.2 Opt-In Trait Interface (Zero Type Piracy)
 
@@ -493,35 +520,34 @@ end
 Construct a vector of `prototype`'s type/metadata/space **aliasing** the column view `col`
 (zero copy).
 
-**CRITICAL CPU zero-offset rule & GC rooting (B-5)**: On CPU, `wrapflat` MUST NOT hand a
+**CRITICAL CPU zero-offset rule, pre-cached `colvecs`, & GC rooting (B-5, R-MEM1)**: On CPU, `wrapflat` MUST NOT hand a
 raw `SubArray` `view(M, :, j)` to `TensorKit` or generic user code! `TensorKit`'s
 `StridedSubblocks` (`TensorKit.jl` `src/tensors/blockiterators.jl:203-211`) calls
 `parent(StridedView(data))`, which discards the `SubArray` offset and **silently aliases
-column 1**!
+column 1**! Note also that `Base.wrap(Array, memoryref(mem, offset), (n,))` preserves
+`memoryrefoffset(ref) == offset` (`base/array.jl:3217-3234`) and therefore **still aliases
+column 1** under `StridedSubblocks`!
 
-Instead, on **Julia ≥ 1.11** when `parent(col) isa Matrix{S}` (i.e., `Memory`-backed —
-verified in Julia Base 1.13.4 `base/array.jl:3217-3255` and `base/boot.jl:594-596`):
-```julia
-# `offset` is the 1-based linear index into `parent(col).ref.mem`
-ref = memoryref(parent(col).ref.mem, offset)
-vec = Base.wrap(Array, ref, (n,))   # strongly roots backing `Memory{S}`!
-```
-*(Wait: verify `Base.memoryrefoffset(vec.ref)`! `Base.wrap(Array, ref, (n,))` preserves
-`memoryrefoffset(ref) == offset` — see `base/array.jl:3217-3234`, `_wrap` keeps `ref`
-verbatim. For code that requires `memoryrefoffset == 1` **strictly**, such as `TensorKit`
-`StridedSubblocks`, construct a fresh zero-offset `Memory{S}` header via
-`mem = unsafe_wrap(Memory{S}, pointer(col), n)` + `Base.wrap(Array, mem, (n,))` with a
-strong GC reference/finalizer pinning `parent(col)` — exact pattern in `MPSKit.jl`
-`src/environments/storage.jl:125-146`, `wrap_mapping`.)*
-
-On **Julia 1.10** and non-`Memory`-backed matrices (e.g., `mmap` views without `Memory`),
-`unsafe_wrap(Array, pointer(col), (n,))` does NOT root the backing buffer; the `StridedBasis`
-and its `data` matrix MUST stay alive and `data` MUST NOT be swapped while any wrapped view
-is live. Therefore, §5.7 mandates that `basistransform!` **copies `buf` back into `data`
-(`copyto!`) instead of pointer-swapping**.
-
-On **GPU**, `view(CuMatrix, :, j)` returns an offset `CuVector` (`GPUArrays.derive`),
-which `TensorKit` CUDA/GPUArrays extensions honor (runtime verification pending).
+Normative **per-Julia-version recipe** (pre-cached once per column in `b.colvecs::Vector{T}` at
+`allocate_basis` time — **zero per-`getindex` allocation or finalizer**):
+- **Julia ≥ 1.11, heap `Matrix{S}`**:
+  ```julia
+  mem = unsafe_wrap(Memory{S}, pointer(data, (j - 1) * n + 1), n)  # memoryrefoffset == 1
+  vec = Base.wrap(Array, mem, size(proto))  # preserves Array{S,N} shape (R-MEM NB)
+  ```
+  GC rooting is via the `StridedBasis` holding `data` (views are valid **only** while the basis
+  is alive — §4.1 contract; `pop!` and returned solver vectors are always copied out).
+  **Never** pin a finalizer-bearing object through a finalizer closure (causes GC cycles /
+  same-cycle finalization).
+- **Mmap-backed matrices (downstream `MPSKit`)**: use `MPSKit`'s refcounted
+  `wrap_mapping(handle, ptr, n)` (`src/environments/storage.jl:195-200`, fixed from `125-146` — R-MEM NB).
+- **Julia 1.10**: `unsafe_wrap(Array, pointer(data, (j - 1) * n + 1), size(proto); own = false)`,
+  cached in `b.colvecs`, valid only while the basis is alive.
+- **Tests MUST assert `Base.memoryrefoffset(vec.ref) == 1`** on Julia ≥ 1.11 CPU column views.
+- **`TensorKit` guard**: `wrapflat(::TensorMap, col)` on CPU MUST reject `SubArray` or
+  nonzero-offset `Array` (`ArgumentError`).
+- **GPU**: `view(CuMatrix, :, j)` returns an offset `CuVector` (`GPUArrays.derive`),
+  which `TensorKit` CUDA/GPUArrays extensions honor (runtime verification pending).
 """
 function wrapflat end
 
@@ -561,7 +587,7 @@ end
 
 | Vector Type | Owning Location | Notes |
 | :--- | :--- | :--- |
-| `Array{S,N}` / `DenseVector{S}` (`S <: Number`) | **KrylovKit core** (`src/stridedbasis.jl`) | `flatstorage(x::Array{S,N}) = vec(x)` (reshape, zero-copy; `flatstorage(x::DenseVector{<:Number}) = x`). `wrapflat(proto::Array{S,N}, col)` reshapes the zero-offset `Vector{S}` back to `size(proto)` (zero-copy via `reshape`). Internally BLAS kernels use `view(M, :, 1:k)` directly; `innerweights(::DenseArray) = nothing`. |
+| `Array{S,N}` / `DenseVector{S}` (`S <: Number`) | **KrylovKit core** (`src/stridedbasis.jl`) | `flatstorage(x::Array{S,N}) = vec(x)` (reshape, zero-copy; `flatstorage(x::DenseVector{<:Number}) = x`). `wrapflat(proto::Array{S,N}, col)` wraps the zero-offset column with `size(proto)` (`Base.wrap(Array, mem, size(proto))` on Julia ≥ 1.11; `unsafe_wrap(Array, ptr, size(proto); own = false)` on 1.10 — R-MEM NB), matching `T = Array{S,N}`. Internally BLAS kernels use `view(M, :, 1:k)` directly; `innerweights(::DenseArray) = nothing`. |
 | `CuArray{S}` / `CuVector{S}` | **KrylovKit weakdep ext** (`ext/KrylovKitCUDAExt.jl`) | New `[weakdeps]` / `[extensions]` entry in `Project.toml` (`CUDA = "5, 6"`, matching `QuantumSimulator/julia/Manifest.toml` CUDA `6.4.2`). Overrides `_is_device_matrix(::CuMatrix) = true`. `view(CuMatrix, :, j)` (`GPUArrays.derive`) preserves offsets — runtime verification required on `gpu-cloudtop`. |
 | `TensorKit.TensorMap` | **Downstream `TensorKit/ext/TensorKitKrylovKitExt.jl`** *(NOT `MPSKit`, which would be type piracy!)* | Gate strictly on `InnerProductStyle(x) === EuclideanInnerProduct()`. `flatcompatible` checks space equality. Abelian sectors (`Trivial`, `U1`, `Zn`, `FermionParity`): `innerweights = nothing`. Non-Abelian (`SU2`, …): per-block constant weight `dim(c)` on contiguous ranges (`TensorKit` `vectorinterface.jl:124-139`). |
 | `MPSKit.GPUKrylovVec{T,W}` | **Downstream `MPSKit` ext** | `MPSKit` owns `GPUKrylovVec` and defines its `flatstorage` / `wrapflat` / `innerweights` / metric policy (§5.6). |
@@ -581,12 +607,13 @@ function allocate_basis(::StridedBasisSpec, v::T, maxdim::Int) where {T}
 end
 ```
 
-**Ownership & lifetime invariants**:
-1. **`getindex(b, i)`** calls `wrapflat(b.proto, view(b.data, :, i))`. On CPU this returns a **zero-offset `Vector{S}`** aliasing column `i` (safe with `TensorKit`'s `StridedSubblocks`, safe with functions typed `f(x::Vector)`, and safe while `b` is live and slot `i` is not mutated). On GPU this returns an offset `CuVector` view (`GPUArrays.derive`).
+**Ownership, copying & lifetime invariants (R-MEM1, R-MEM2, R-MEM4)**:
+1. **`getindex(b, i)`** returns the pre-cached `b.colvecs[i]` (built once in `allocate_basis` via `wrapflat(b.proto, view(b.data, :, j))`). On CPU this is a **zero-offset `Array{S,N}`** (or `Vector{S}`) aliasing column `j` (safe with `TensorKit`'s `StridedSubblocks`, zero per-`getindex` alloc/finalizer, valid while `b` is live and slot `j` is not mutated or shifted by `popfirst!`). On GPU this is an offset `CuVector` view (`GPUArrays.derive`).
 2. **`pop!(b)` MUST copy out** into a freshly owned vector (`copy` of column `b.k` wrapped in a fresh independent buffer matching `b.proto`, **not** aliasing `b.data`).
-3. **Returned solver vectors MUST NOT pin `b.data`**: `eigsolve` / `schursolve` / `svdsolve` / `linsolve` build eigenvectors/solutions via `B * v` (which allocates fresh vectors via `zerovector(first(b), ...)`) or `scale(r, ...)` — never return raw `b[i]` aliases that would pin an `(n × maxdim)` matrix alive after the solve returns.
-4. **`push!` / `setindex!` guard**: Check `flatcompatible(b.proto, v)` (under `@boundscheck` or always for `TensorMap` spaces) so mismatched vectors fail loudly with `DimensionMismatch`/`ArgumentError` instead of silently corrupting column memory.
-5. **Strong GC reference on CPU**: Because zero-offset `Vector{S}` views produced by `wrapflat` point directly into `b.data`, the view lifetime is bound to `b` remaining live (already guaranteed by §4.1: "`b[i]` valid until next mutation of slot `i`"). For maximum safety with `unsafe_wrap(Memory{S}, ptr, n)`, follow `MPSKit`'s `wrap_mapping` pattern retaining a strong ref to `b.data` if a view can outlive `b` — and NEVER return a wrapped column from `pop!` or from a solver.
+3. **`copy_basis(::StridedBasis)` & `Base.deepcopy_internal(::StridedBasis, ::IdDict)` (R-MEM2)**: explicit implementations that allocate a fresh `flatalloc(b.proto, b.maxdim)`, `copyto!` columns `1:b.k`, rebuild `colvecs` against the fresh matrix, share immutable `proto`/`weights`, and reset scratch buffers (`buf`, `wbuf`, `dhbuf`, `dUbuf`) to `nothing`. Tests must assert zero aliasing between original and copy.
+4. **Returned solver vectors MUST NOT pin `b.data`**: `eigsolve` / `schursolve` / `svdsolve` / `linsolve` build eigenvectors/solutions via `B * v` (which allocates fresh vectors via `zerovector(first(b), ...)`) or `scale(r, ...)` — never return raw `b[i]` aliases that would pin an `(n × maxdim)` matrix alive after the solve returns.
+5. **`push!` / `setindex!` guard**: Check `flatcompatible(b.proto, v)` (under `@boundscheck` or always for `TensorMap` spaces) so mismatched vectors fail loudly with `DimensionMismatch`/`ArgumentError` instead of silently corrupting column memory.
+6. **Strong GC lifetime**: Zero-offset views in `b.colvecs` are valid strictly while `b` (and thus `b.data`) remains live (never return a wrapped column from `pop!` or from a solver, and never pin a finalizer-bearing object through a finalizer closure). For mmap-backed matrices, use `MPSKit`'s refcounted `wrap_mapping` (`storage.jl:195-200`).
 
 ### 5.4 Kernels on `StridedBasis`
 
@@ -597,17 +624,19 @@ Let `Vk = view(b.data, :, 1:b.k)` and `Vr = view(b.data, :, r)`.
 | `push!(b, v)` | `copyto!(view(b.data, :, b.k + 1), flatstorage(v)); b.k += 1` | same | O(n), 0 B alloc |
 | `setindex!(b, v, i)` | `copyto!(view(b.data, :, i), flatstorage(v))` | same | O(n), 0 B alloc |
 | `pop!(b)` | `out = _copy_owned(b.proto, view(b.data, :, b.k)); b.k -= 1; return out` | same | O(n), 1 alloc (owned) |
-| `popfirst!(b)` *(NB-4)* | **O(n·k) column shift** (circular offset is **NOT** allowed because `getindex` returns contiguous column views): `out = _copy_owned(b.proto, view(b.data, :, 1)); copyto!(view(b.data, :, 1:(b.k - 1)), view(b.data, :, 2:b.k)); b.k -= 1; return out` *(only called by `LanczosIterator(keepvecs = false)`)* | same | O(n·k), 1 alloc (owned) |
+| `popfirst!(b)` *(NB-4, R-MEM4)* | **O(n·k) column-by-column forward loop** (overlapping `copyto!` is **UB on CUDA**! Circular offset is **NOT** allowed because `getindex` returns contiguous column views): `out = _copy_owned(b.proto, view(b.data, :, 1)); for j in 1:(b.k - 1); copyto!(view(b.data, :, j), view(b.data, :, j + 1)); end; b.k -= 1; return out`. **Invalidates ALL outstanding views** (documented contract). *(Only called by `LanczosIterator(keepvecs = false)`, which allocates `maxdim = 2`; test `k = 5` CPU+GPU.)* | same | O(n·k), 1 alloc (owned) |
 | `truncate!(b, k)` | `b.k = k` | same | O(1), 0 B alloc |
 | `setscaled!(b, i, x, α)` | `view(b.data, :, i) .= α .* flatstorage(x)` (or `mul!`/`lmul!`) | same | O(n), 0 B alloc |
 | `pushscaled!(b, r, α)` / `pushscaled!!` | `b.k += 1; view(b.data, :, b.k) .= α .* flatstorage(r)` | same | O(n), 0 B alloc |
-| `project!!(y, b, x, α, β, r)` | CPU: `mul!(y, Vr', flatstorage(x), α, β)` (single **BLAS-2 gemv**). Device (`_is_device_matrix(b.data)`): `dy = view(b.dhbuf, 1:length(r)); mul!(dy, Vr', flatstorage(x), α, β); copyto!(y, dy)` *(if `β != 0`, first `copyto!(dy, y)`)* | `wbuf = _ensure_wbuf!(b); wbuf .= b.weights .* flatstorage(x);` then same `mul!(..., Vr', wbuf, α, β)` (uses length-`n` `wbuf`, NOT `hbuf`!) | O(n·k), 0 B alloc |
-| `unproject!!(y, b, x, α, β, r)` | CPU: `mul!(flatstorage(y), Vr, x, α, β == 0 ? false : β)` (hard zero on `β == 0`). Device: `dx = view(b.dhbuf, 1:length(r)); copyto!(dx, x); mul!(flatstorage(y), Vr, dx, α, β == 0 ? false : β)` | same (metric does not affect linear combination!) | O(n·k), 0 B alloc |
-| `rank1update!(b, y, x, α, β, r)` | CPU: if `β == 1`, `mul!(Vr, flatstorage(y), x', α, true)` (or `BLAS.gerc!`); else scale `Vr` by `β` then `gerc!`. Device: copy `x` into `dx = view(b.dhbuf, 1:length(r))` first. | same | O(n·k), 0 B alloc |
+| `project!!(y, b, x, α, β, r)` | Guard `length(r) == 0` (R-MEM NB). Fast path only when `eltype(y) == S && flatstorage(x) !== nothing && flatcompatible(b.proto, x)` (else mixed-eltype split/fallback — see below, R-NUM3). CPU: `mul!(y, Vr', flatstorage(x), α, iszero(β) ? false : β)` (single **BLAS-2 gemv**). Device (`_is_device_matrix(b.data)`): `dy = view(b.dhbuf, 1:length(r)); iszero(β) \|\| copyto!(dy, y); mul!(dy, Vr', flatstorage(x), α, iszero(β) ? false : β); copyto!(y, dy)`. | `wbuf = _ensure_wbuf!(b); wbuf .= b.weights .* flatstorage(x);` then same `mul!(..., Vr', wbuf, α, ...)` (uses length-`n` `wbuf`, NOT `hbuf`!) | O(n·k), 0 B alloc |
+| `unproject!!(y, b, x, α, β, r)` | Guard `length(r) == 0` (R-MEM NB). Fast path only when `eltype(x) == S && flatstorage(y) !== nothing && flatcompatible(b.proto, y)` (else mixed-eltype split/fallback — R-NUM3). CPU: `mul!(flatstorage(y), Vr, x, α, iszero(β) ? false : β)` (hard zero on `β == 0`). Device: `dx = view(b.dhbuf, 1:length(r)); copyto!(dx, x); mul!(flatstorage(y), Vr, dx, α, iszero(β) ? false : β)`. | same (metric does not affect linear combination!) | O(n·k), 0 B alloc |
+| `rank1update!(b, y, x, α, β, r)` | Guard `length(r) == 0` (R-MEM NB). **R-NUM2 formula**: `mul!(Vr, reshape(flatstorage(y), :, 1), x', α, iszero(β) ? false : β)` (`x'` conjugates; `false` hard-zeros `NaN`/`Inf` when `β == 0`; alternative: `ger!`/`gerc!` by `BlasReal`/`BlasComplex` with `fill!` on `β == 0` and generic loop fallback). Device: stage `x` into `dx = view(b.dhbuf, 1:length(r))` first. | same | O(n·k), 0 B alloc |
 | `basistransform!(b, U)` | `m, n = size(U); m == b.k \|\| throw(DimensionMismatch()); buf = _ensure_buf!(b);` CPU: `mul!(view(buf, :, 1:n), view(b.data, :, 1:m), U); copyto!(view(b.data, :, 1:n), view(buf, :, 1:n))` (Device: stage `U` into `dU = view(_ensure_dUbuf!(b), 1:m, 1:n)` via `copyto!` first). **Leaves `b.k == m` unchanged** (§4.2, §4.3, B-2); **always `copyto!`, no pointer swap** (B-5). | same | O(n·m·k), 0 B alloc (warm) |
-| `rmul!(b, G::Givens)` | In-place column loop on `view(b.data, :, G.i1)` and `view(b.data, :, G.i2)` (`@simd`) — or `BLAS.rot!` for real | same | O(n), 0 B alloc |
-| `orthogonalize!!` (MGS/MGS2/MGSIR) | Column-loop MGS over `view(b.data, :, j)` using `b.hbuf` (length `maxdim`) for projection scalars | **MUST use `b.weights`** (`wbuf = _ensure_wbuf!(b); wbuf .= b.weights .* qj; s = dot(wbuf, v)` or `wbuf .= b.weights .* v; s = dot(qj, wbuf)`) — NB-4 | O(n·k), 0 B alloc |
-| `block_reorthogonalize!(R, b)` | **Falls back to generic `Basis` loop unless `all(r -> flatcompatible(b.proto, r), R)`** (NB-4). When compatible, pack `R` into `(n, p)` scratch matrix `Rm` (allocated lazily or passed via `b` scratch): `H = view(b.hbuf_mat, 1:b.k, 1:p)` (scratch `(maxdim, p)`), `mul!(H, Vr', Rm); mul!(Rm, Vr, H, -1, 1)` (2-pass for MGS2 equivalence if needed!). | `WRm .= b.weights .* Rm; mul!(H, Vr', WRm); mul!(Rm, Vr, H, -1, 1)` (using `(n, p)` weighted scratch `WRm`) | O(n·k·p), BLAS-3 |
+| `rmul!(b, G::Givens)` | **R-NUM NB**: KrylovKit convention is `q1′ = c*q1 - conj(s)*q2`, `q2′ = s*q1 + c*q2`. **Do NOT use `BLAS.rot!`** (opposite sign unless passing `-conj(s)`). Use an explicit `@simd` column loop (or broadcast) on `view(b.data, :, G.i1)` and `view(b.data, :, G.i2)`. | same | O(n), 0 B alloc |
+| `orthogonalize!!` (MGS/MGS2/MGSIR) | Column-loop MGS over `view(b.data, :, j)` using `b.hbuf` (length `maxdim`) for projection scalars | **R-NUM NB — fused weighted MGS loop**: `s = Σ conj(q_i) * w_i * v_i` (single pass, **no `wbuf` traffic**) | O(n·k), 0 B alloc |
+| `block_reorthogonalize!(R, b)` | **Falls back to generic `Basis` loop unless `all(r -> flatcompatible(b.proto, r), R)`** (NB-4). When compatible, use **local scratch** `(n, p)` matrix `Rm` and `(maxdim, p)` matrix `H` (R-MEM6, R-NUM NB — no permanent matrix field on `StridedBasis`): `mul!(H, Vr', Rm); mul!(Rm, Vr, H, -1, 1)` (2-pass for MGS2 equivalence if needed). | Local `(n, p)` weighted scratch `WRm .= b.weights .* Rm; mul!(H, Vr', WRm); mul!(Rm, Vr, H, -1, 1)`. | O(n·k·p), BLAS-3 |
+
+> **Mixed-eltype handling — real basis × complex coefficients (R-NUM3)**: Real nonsymmetric `Arnoldi`/`BiArnoldi` can compute `B * v` with real basis vectors and complex eigenvector coefficients `v` (`src/eigsolve/arnoldi.jl:155-158`, `src/eigsolve/biarnoldi.jl:176-181`). `StridedBasis` kernels take the BLAS fast path **only** when `eltype(x) === S` / `eltype(y) === S` / `eltype(U) === S` and `flatstorage(y) !== nothing && flatcompatible(b.proto, y)`. For a real basis × complex coefficients, split into real and imaginary parts (two real `gemv` calls into `reinterpret` views) or fall back to the generic `Basis` loop (on device, a temporary promoted-eltype buffer is acceptable since this occurs only during rare final eigenvector extraction). Tests MUST cover real nonsymmetric `eigsolve` and `bieigsolve` with complex eigenvalues on `StridedBasis` (CPU + GPU).
 
 ### 5.5 Numerical Equivalence & Non-Default Status
 
@@ -692,11 +721,13 @@ Stores Krylov vectors in pinned host RAM (`HostMatrix{S} <: AbstractMatrix{S}`, 
 | 5 | `prevpow(2, div(4096, n))` throws `DomainError` when `n > 4096` | `src/orthonormal.jl:165,244,330` | Use `blocksize = max(1, prevpow(2, max(1, div(BLOCKSIZE, n))))` (or `div(BLOCKSIZE, n) < 1 ? 1 : prevpow(2, div(BLOCKSIZE, n))`). | S1 |
 | 6 | `setindex!(b, i, q)` arg names swapped; missing `eltype(::Type)` | `src/orthonormal.jl:42`, `src/orthonormal.jl:36` | Fix arg names to `Base.setindex!(b::OrthonormalBasis, q, i) = setindex!(b.basis, q, i)`; add `Base.eltype(::Type{<:Basis{T}}) where {T} = T`. | S1 |
 | 7 | `deepcopy(state)` in `Base.iterate` copies entire basis per step | `src/factorizations/{arnoldi.jl:130, lanczos.jl:167, gkl.jl:178, biarnoldi.jl:50}` | Keep `deepcopy` default via `copy_basis(b) = deepcopy(b)` (S1) and route all 4 `Base.iterate` methods through frozen helper `copy_factorization(state)` (S3, see §4.4 & §9.2). Mmap/out-of-core specs override `copy_basis` (or advise users to use `initialize`/`expand!` loop). | S1, S3 |
-| 8 | Manual `V[i]` loops bypassing kernels | `src/linsolve/gmres.jl:101-103` (→ `unproject!!`);<br>`src/eigsolve/biarnoldi.jl:281-284,292-295,350-354,405-408` (→ `project!!`/`unproject!!`; **NB-7**: line `352` is `MM[L + 1, i] = inner(W[L + 1], V[i])`, so converting to `project!!` over `V` computes `inner(V[i], W[L + 1])` — MUST `conj!` the result!);<br>`src/eigsolve/golubye.jl:66-69,81-84,235-239,274-278,285-292` (→ `project!!`/`unproject!!` / `orthogonalize!!`) | Route through `project!!` / `unproject!!` / `orthogonalize!!` so custom/strided bases execute bulk kernels. *(Bit-identity exception for `JULIA_NUM_THREADS > 1` only; at `JULIA_NUM_THREADS = 1` generic loops preserve exact summation order — see §1.3, B-6.)* *(Also note `gmres.jl:44` off-by-one `sizehint!(fact, krylovdim)` → `krylovdim + 1`.)* | S4 |
+| 8 | Manual `V[i]` loops bypassing kernels | `src/linsolve/gmres.jl:101-103` (→ `unproject!!`);<br>`src/eigsolve/biarnoldi.jl:281-284,292-295,350-351,405-408` (→ `project!!`/`unproject!!`; **R-NUM5**: **keep `src/eigsolve/biarnoldi.jl:352` (`MM[L + 1, i] = inner(W[L + 1], V[i])`) as an explicit manual loop** for exact bit-identity — only kernelize line `351` and the other listed sites);<br>`src/eigsolve/golubye.jl:66-69,81-84,285-292` (→ `project!!`/`unproject!!` / `orthogonalize!!`; **R-NUM1**: **remove `golubye.jl:235-239,274-278`** — keep those MGS loops untouched, consistent with §7 #10, avoiding per-step allocation) | Route the listed loops through `project!!` / `unproject!!` / `orthogonalize!!` so custom/strided bases execute bulk kernels. *(Bit-identity exception for `JULIA_NUM_THREADS > 1` only; at `JULIA_NUM_THREADS = 1` generic loops preserve exact summation order — see §1.3, B-6.)* *(Also note `gmres.jl:44` off-by-one `sizehint!(fact, krylovdim)` → `krylovdim + 1`.)* | S4 |
 | 9 | Residual handoff `B[keep+1] = scale!!(residual(fact), 1/β)` then `shrink!` `pop!` aliases `fact.r` into basis | `src/eigsolve/lanczos.jl:106-112`, `arnoldi.jl:437-441`, `biarnoldi.jl:424-439`, `svdsolve.jl:247-273`, `gmres.jl:239-246` | Document as valid under copy-in contract provided `pop!` returns an owned vector (§4.1). Test explicitly with `CopyInBasis` poison-on-pop (§8). | S4, S6 |
 | 10 | Incidental bugs & intentional MGS2/MGSIR note | • `src/factorizations/biarnoldi.jl:47`: `eps(typeof(nr))` on a 2-tuple → `eps(typeof(minimum(nr)))`<br>• `src/factorizations/lanczos.jl:331-335,368-372` & `src/eigsolve/golubye.jl:235-239,274-278` (**B-1**): **NOT a bug — do NOT change to `s += ds`!** `α` is the diagonal entry `H_kk` (already orthogonalized against `v === V[end]`); only the overlap with `q === V[end] === v` on the **last** iteration must be added, matching CGS2's `α += s[end]` at `lanczos.jl:320-321` / `golubye.jl:222-223` (and CGSIR at `lanczos.jl:352` / `golubye.jl:257`). Only the initializations `s = α` / `s = zero(α)` are dead. Preserve the exact semantics (optionally clarify with a comment or last-iteration assignment with zero numerical change).<br>• `src/linsolve/linsolve.jl:125-185`: `linselector` lacks `alg_rrule = nothing` kwarg (unlike `eigselector`)<br>• `src/algorithms.jl:508`: `LSMR` docstring says `krylovdim=1`, actual default at line `537` is `KrylovDefaults.krylovdim[]` | Fix `biarnoldi.jl:47`, `linsolve.jl`, and `algorithms.jl` in their owning shards. Leave `lanczos.jl:331-335,368-372` and `golubye.jl:235-239,274-278` numerically untouched. | S2 (`linsolve.jl`, `algorithms.jl`), S3 (`biarnoldi.jl`; note only in `lanczos.jl`), S4 (note only in `golubye.jl`) |
 
-*Bonus verified bug*: `src/factorizations/blocklanczos.jl:248,252` uses range `getindex` `V[(k - bs + 1):k]` — replace with comprehension in S3 (§4.1).
+*Bonus verified bugs*:
+- `src/factorizations/blocklanczos.jl:248,252` uses range `getindex` `V[(k - bs + 1):k]` — replace with comprehension in S3 (§4.1).
+- `src/lssolve/lsmr.jl:81,87` (**R-NUM4**): early `α <= tol` or `β <= tol` leaves `length(V) < K`, causing `DimensionMismatch`/`BoundsError` on later iterations. Fix to `view(Vv, 1:length(V))` (line `81`) and `if length(V) < K` (line `87`) in S4 (bit-identical on normal runs).
 
 ---
 
@@ -705,12 +736,13 @@ Stores Krylov vectors in pinned host RAM (`HostMatrix{S} <: AbstractMatrix{S}`, 
 | Test File (Shard S6) | What It Verifies |
 | :--- | :--- |
 | `test/basis/copyin_basis.jl` | Test-only `CopyInBasis{T} <: Basis{T}` implementing **ONLY** §4.1 required primitives (zero optional hooks, zero kernel overrides). Copies on every `getindex` and `setindex!`/`push!`, and **poisons** internal slot memory with `NaN` / sentinel on `pop!`, `popfirst!`, `resize!`, `empty!` to catch any aliasing bug (`D4` #2, #3, #4, #9). **Hardening (NB-8)**: (a) use a **different `u₀`** in GKL `initialize!` so a missing write-back at `gkl.jl:228` fails loudly; (b) instrument `getindex` with a `Threads.Atomic{Int}` in-flight counter asserting max concurrency `<= 1` under `JULIA_NUM_THREADS=4` (catches any unguarded concurrent read when `is_threadsafe_basis == false`); (c) explicitly test `LanczosIterator(...; keepvecs = false)`. Run across ALL solvers (`eigsolve` Lanczos/BlockLanczos/Arnoldi, `schursolve`, `realeigsolve`, `bieigsolve`, `geneigsolve`, `svdsolve`, `linsolve` GMRES/GMRES-DR, `reallinsolve`, `lssolve`, `reallssolve`, `exponentiate`, `expintegrator`) and ALL iterators (`LanczosIterator`, `BlockLanczosIterator`, `ArnoldiIterator`, `GKLIterator`, `BiArnoldiIterator`), across vector modes `:vector`, `:inplace`, `:outplace`, `:mixed`, `InnerProductVec`, `Tuple` (fallback), and `Float64`/`ComplexF64`. |
-| `test/basis/strided_basis.jl` | `StridedBasis` unit tests: `flatstorage`/`wrapflat`/`innerweights` traits (incl. `Array{S,N}` reshape round-trip), fallback on `Tuple`/`InnerProductVec`/`MinimalVec`, capacity overflow error, `pop!` ownership (no aliasing), `popfirst!` O(n·k) shift (`keepvecs = false`), rectangular `basistransform!` (GMRES-DR `(m+1)×(k+1)` **preserving `length(b) == m + 1`**), weighted inner product (synthetic non-Euclidean positive weights matching `InnerProductVec`, incl. **weighted MGS**), `rmul!` Givens/Householder, `block_reorthogonalize!` (incl. fallback when not `flatcompatible`), and solver tests vs `OrthonormalBasis` to floating-point tolerance (`tolerance(T)`). |
-| `test/basis/bit_identity.jl` | Default `OrthonormalBasisSpec()` bit-identity against `fdc8803` snapshots (same RNG seed), **MUST run at `JULIA_NUM_THREADS=1`** (B-6), covering every solver & iterator (excluding explicitly documented §7 bug fixes #1 and #5; §7 #8 is bit-identical at 1 thread and only permitted to differ at `JULIA_NUM_THREADS > 1`). |
-| `test/basis/allocations.jl` | `@allocated` regression checks: warm-path `StridedBasis` `push!`, `setindex!`, `setscaled!`, `pushscaled!`, `project!!`, `unproject!!`, `rank1update!`, `basistransform!`, `rmul!(b, G)` == `0` B; `OrthonormalBasisSpec()` solver/iterator allocations `<=` `fdc8803` baseline. |
-| `test/basis/constructors.jl` | All 8 algorithms: old N-arg positional ctors, `GMRES{O,S}(...)` (5-arg & 6-arg), full-arity positional ctor, `Accessors`/ConstructionBase-style rebuild preserving `basis`, structural `==`, `eigselector`/`linselector` (`CG` ignores `basis`, accepts `alg_rrule`)/`bieigsolve` kwarg threading, 3-arg `LanczosIterator(f, x₀, orth)`, all 6 `alg_rrule` propagation sites (incl. AD on `Tuple` vectors). |
-| `test/basis/hazards.jl` | Targeted regression tests for §7 items 1–10 (incl. `n > 4096` for `prevpow` fix, `is_threadsafe_basis == false` basis under `JULIA_NUM_THREADS=4`, `GKL` `initialize!` write-back, `BiArnoldiIterator` `iterate` termination, `BlockLanczos` no range `getindex`). |
-| Existing `test/aqua.jl` + `test/runtests.jl` | Full test suite run on `cloudtop-2` with BOTH `JULIA_NUM_THREADS=1` and `JULIA_NUM_THREADS=4`, plus `Aqua.test_all` / `Aqua.test_ambiguities`. |
+| `test/basis/strided_basis.jl` | `StridedBasis` unit tests: `flatstorage`/`wrapflat`/`innerweights` traits (incl. `Array{S,N}` reshape round-trip, `Base.memoryrefoffset(vec.ref) == 1` on Julia ≥ 1.11, `length(r) == 0` guard — R-MEM1, NB), fallback on `Tuple`/`InnerProductVec`/`MinimalVec`, capacity overflow error, `pop!` ownership (no aliasing), `copy_basis` & `deepcopy` zero-aliasing (R-MEM2), `popfirst!` forward column-loop shift at **`k = 5` CPU+GPU** (`keepvecs = false` allocates `maxdim = 2` — R-MEM4, NB), rectangular `basistransform!` (GMRES-DR `(m+1)×(k+1)` **preserving `length(b) == m + 1`**), weighted inner product (synthetic non-Euclidean positive weights matching `InnerProductVec`, incl. **fused weighted MGS** and `0.0` gap weights — R-MEM5, R-NUM NB), `rmul!` Givens (matching KrylovKit sign convention, NOT `BLAS.rot!`) & Householder, `block_reorthogonalize!` (incl. fallback when not `flatcompatible`), **mixed-eltype real nonsymmetric `eigsolve`/`bieigsolve` with complex eigenvalues on CPU+GPU** (R-NUM3), and solver tests vs `OrthonormalBasis` to floating-point tolerance (`tolerance(T)`). |
+| `test/basis/bit_identity.jl` + `test/basis/snapshots_fdc8803.jl` | Plain-text hex snapshots (`reinterpret(UInt64, x)`) plus `VERSION` and BLAS config metadata generated from a clean `fdc8803` worktree on `cloudtop-2` at 1 thread (`JULIA_NUM_THREADS=1`, `JULIA_NO_SYSIMAGE=1` — R-INT11). Asserts are guarded by `get_num_threads() == 1` (or `disable_threads()` in `try`/`finally`), covering every solver & iterator (excluding explicitly documented §7 bug fixes #1 and #5; §7 #8 and `biarnoldi.jl:352` are bit-identical at 1 thread — R-NUM5; `lsmr.jl:81,87` is bit-identical on normal runs — R-NUM4). |
+| `test/basis/allocations.jl` | `@allocated` regression checks (warmed up before measuring — R-INT11): warm-path `StridedBasis` `push!`, `setindex!`, `setscaled!`, `pushscaled!`, `project!!`, `unproject!!`, `rank1update!`, `basistransform!`, `rmul!(b, G)` == `0` B; `OrthonormalBasisSpec()` solver/iterator allocations `<=` `fdc8803` baseline. |
+| `test/basis/constructors.jl` | All 8 algorithms: old N-arg positional ctors, `GMRES{O,S}(...)` (5-arg & 6-arg), full-arity positional ctor, `Accessors`/ConstructionBase-style rebuild preserving `basis`, structural `==`, `eigselector`/`linselector` (`CG` ignores `basis`, accepts `alg_rrule`)/`bieigsolve` kwarg threading, 3-arg `LanczosIterator(f, x₀, orth)`, 5-arg positional `BiArnoldiIterator`, all 6 `alg_rrule` propagation sites (incl. AD on `Tuple` vectors). |
+| `test/basis/hazards.jl` | Targeted regression tests for §7 items 1–10 (incl. `n > 4096` for `prevpow` fix, `is_threadsafe_basis == false` basis under `JULIA_NUM_THREADS=4` with `Threads.nthreads() == 4` assertion, `GKL` `initialize!` write-back, `BiArnoldiIterator` `iterate` termination, `BlockLanczos` no range `getindex`, `LSMR` early `α <= tol` / `β <= tol` ring-buffer fix at `lsmr.jl:81,87`). |
+| `test/gpu/*.jl` *(gated separate dir, no `CUDA` in CPU `test/Project.toml` — R-INT3)* | GPU `StridedBasis` tests (`CuMatrix`, `copyto!`, `popfirst!` `k = 5`, mixed-eltype real×complex, `view(CuMatrix, :, j)` offset handling, `KrylovKitCUDAExt` public-API checks) run only on `afeuerpfeil-gpu-1` via `gpu-test-run`. |
+| Existing `test/aqua.jl` + `test/runtests.jl` + `docs/make.jl` | Full test suite run on `cloudtop-2` with `JULIA_NUM_THREADS=1` AND `JULIA_NUM_THREADS=4` (asserting `Threads.nthreads() == 4`), `JULIA_NO_SYSIMAGE=1`, plus `Aqua.test_all` / `Aqua.test_ambiguities` (distinct arities — R-NUM NB) and downstream `Test.detect_ambiguities(MPSKit, KrylovKit)`. `docs/make.jl` lists `man/basis_interface.md`. |
 
 ---
 
@@ -720,12 +752,12 @@ Stores Krylov vectors in pinned host RAM (`HostMatrix{S} <: AbstractMatrix{S}`, 
 
 | Shard | Scope | Strictly Owned Files |
 | :--- | :--- | :--- |
-| **S1** | Core basis API, `AbstractBasisSpec`, `OrthonormalBasisSpec`, generic `Basis{T}` fallbacks, traits (`is_threadsafe_basis`, 2-arg `_use_multithreaded_array_kernel`), optional hooks (`truncate!`, `setscaled!`, `pushscaled!`, `pushscaled!!`, `copy_basis`), `OrthonormalBasis` fast paths, §7 #2–#6 | `src/KrylovKit.jl`, `src/orthonormal.jl`, `src/dense/givens.jl`, `src/dense/reflector.jl` |
-| **S2** | 8 algorithm structs + backward-compat & full-arity ctors, `KrylovDefaults.basis`, selectors (`eigselector`, `linselector`), `alg_rrule` propagation (incl. `ChainRulesCoreExt`), `LSMR` docstring fix | `src/algorithms.jl`, `src/eigsolve/eigsolve.jl`, `src/linsolve/linsolve.jl`, `ext/KrylovKitChainRulesCoreExt/eigsolve.jl`, `ext/KrylovKitChainRulesCoreExt/svdsolve.jl` |
-| **S3** | Parameterized factorizations & iterators (`basis`, `maxdim`), explicit unparameterized full-arity outer ctors (`LanczosIterator`, `GKLIterator`, `BlockLanczosIterator` — NB-2), `allocate_basis` calls in factorizations, `copy_factorization(state)` & `Base.iterate` updates (B-4), `block_reorthogonalize!` on `Basis`, §7 #1, #7, #10 (`biarnoldi.jl:47`; note-only on `lanczos.jl:331-335,368-372`), remove range `getindex` in `blocklanczos.jl` | `src/factorizations/lanczos.jl`, `src/factorizations/arnoldi.jl`, `src/factorizations/blocklanczos.jl`, `src/factorizations/gkl.jl`, `src/factorizations/biarnoldi.jl` |
-| **S4** | Solvers: pass `basis`/`maxdim` to iterators, `alg_rrule` in `lanczos.jl`/`blocklanczos.jl`/`svdsolve.jl`, `allocate_basis` in `golubye.jl`/`lsmr.jl`, `gmres.jl:44` off-by-one fix, §7 #8 manual-loop kernelization (`gmres.jl`, `biarnoldi.jl` with NB-7 `conj!` on line `352`, `golubye.jl`), §7 #10 note-only on `golubye.jl:235-239,274-278` | `src/eigsolve/lanczos.jl`, `src/eigsolve/arnoldi.jl`, `src/eigsolve/blocklanczos.jl`, `src/eigsolve/biarnoldi.jl`, `src/eigsolve/golubye.jl`, `src/eigsolve/svdsolve.jl`, `src/linsolve/gmres.jl`, `src/lssolve/lsmr.jl`, `src/matrixfun/expintegrator.jl` |
-| **S5** | `StridedBasisSpec` (+ export in `src/KrylovKit.jl` when S5 lands — NB-5), `StridedBasis` (`buf`/`wbuf`/`hbuf`/`dhbuf`/`dUbuf` — B-3), `flatstorage`, `flatcompatible`, `wrapflat` (GC-rooted zero-offset CPU — B-5; `Array{S,N}` reshape — NB-6), `innerweights`, `flatalloc`, `_is_device_matrix`, BLAS-2/3 kernels, copy-back `basistransform!` (no pointer-swap, keeps `k == m` — B-2/B-5), O(n·k) shift `popfirst!`, weighted MGS, `block_reorthogonalize!` fallback (NB-4), optional `KrylovKitCUDAExt.jl` for `CuArray` (`CUDA = "5, 6"` — NB-9) | `src/stridedbasis.jl` *(new)*, `ext/KrylovKitCUDAExt.jl` *(new)*, `Project.toml` (`[weakdeps]`/`[extensions]`/`[compat]` for `CUDA = "5, 6"` — coordinate with S1 for `src/KrylovKit.jl` include & `StridedBasisSpec` export) |
-| **S6** | All new tests (`CopyInBasis`, `StridedBasis`, bit-identity, allocations, constructors, hazards) + `testsetup.jl` helpers | `test/basis/*.jl` *(new)*, `test/testsetup.jl` |
+| **S1** | Core basis API, `AbstractBasisSpec`, `OrthonormalBasisSpec` in **`src/basisspec.jl`** included before `algorithms.jl` (R-INT1), generic `Basis{T}` fallbacks, traits (`is_threadsafe_basis` meaning concurrent `getindex` read-safe only, 2-arg `_use_multithreaded_array_kernel`), optional hooks (`truncate!`, `setscaled!`, `pushscaled!`, `pushscaled!!`, `copy_basis`), `OrthonormalBasis` fast paths (`allocate_basis(::OrthonormalBasisSpec, ...)` stays in `orthonormal.jl`), §7 #2–#6 | `src/basisspec.jl` *(new)*, `src/KrylovKit.jl`, `src/orthonormal.jl`, `src/dense/givens.jl`, `src/dense/reflector.jl` |
+| **S2** | 8 algorithm structs + backward-compat & full-arity ctors, `KrylovDefaults.basis`, selectors (`eigselector`, `linselector` — NOT `bieigsolve`, which lives in S4, R-INT2), `alg_rrule` propagation (incl. `ChainRulesCoreExt`), `LSMR` docstring fix (`src/deprecated.jl` untouched) | `src/algorithms.jl`, `src/eigsolve/eigsolve.jl`, `src/linsolve/linsolve.jl`, `ext/KrylovKitChainRulesCoreExt/eigsolve.jl`, `ext/KrylovKitChainRulesCoreExt/svdsolve.jl` |
+| **S3** | Parameterized factorizations & iterators (`basis`, `maxdim`, `keepvecs = false` → `maxdim = 2`), **13 recurrence helpers** generalized `::OrthonormalBasis` → `::Basis` (`lanczosrecurrence`×6, `arnoldirecurrence!!`×1, `block_lanczosrecurrence`×1, `gklrecurrence`×5 — R-NUM1), explicit unparameterized full-arity outer ctors (`LanczosIterator`, `GKLIterator`, `BlockLanczosIterator` — NB-2), `BiArnoldiIterator` 5-arg positional kept, `allocate_basis` calls in factorizations, `copy_factorization(state)` & `Base.iterate` updates (B-4), `block_reorthogonalize!` on `Basis`, §7 #1, #7, #10 (`biarnoldi.jl:47`; note-only on `lanczos.jl:331-335,368-372`), remove range `getindex` in `blocklanczos.jl` | `src/factorizations/lanczos.jl`, `src/factorizations/arnoldi.jl`, `src/factorizations/blocklanczos.jl`, `src/factorizations/gkl.jl`, `src/factorizations/biarnoldi.jl` |
+| **S4** | Solvers: pass `basis`/`maxdim` to iterators, **`bieigsolve` `basis` kwarg** (`src/eigsolve/biarnoldi.jl:119-133` — R-INT2), **`golubyerecurrence`×6** generalized `::OrthonormalBasis` → `::Basis` (R-NUM1), `alg_rrule` in `lanczos.jl`/`blocklanczos.jl`/`svdsolve.jl`, `allocate_basis` in `golubye.jl`/`lsmr.jl`, `gmres.jl:44` off-by-one fix, **`lsmr.jl:81,87` early-termination ring-buffer fix** (R-NUM4), §7 #8 manual-loop kernelization (`gmres.jl`, `biarnoldi.jl` keeping line `352` as manual loop for exact bit-identity — R-NUM5, `golubye.jl` keeping lines `235-239,274-278` MGS loops untouched — R-NUM1) | `src/eigsolve/lanczos.jl`, `src/eigsolve/arnoldi.jl`, `src/eigsolve/blocklanczos.jl`, `src/eigsolve/biarnoldi.jl`, `src/eigsolve/golubye.jl`, `src/eigsolve/svdsolve.jl`, `src/linsolve/gmres.jl`, `src/lssolve/lsmr.jl`, `src/matrixfun/expintegrator.jl` |
+| **S5** | `StridedBasisSpec` (+ export in `src/KrylovKit.jl` when S5 lands — NB-5), `StridedBasis` (`data`, `k`, `maxdim`, `proto`, pre-cached `colvecs::Vector{T}`, `weights`, host `hbuf`, lazy device-homogeneous `wbuf`/`buf`/`dhbuf`/`dUbuf` — R-MEM1/R-MEM6), `copy_basis` & `Base.deepcopy_internal` (R-MEM2), `flatstorage`, `flatcompatible`, `wrapflat` (per-Julia-version zero-offset CPU, `Base.memoryrefoffset == 1` — R-MEM1; `Array{S,N}` shape preserved — NB-6), `innerweights`, `flatalloc`, `_is_device_matrix` (unwrapping `SubArray`/`ReshapedArray`/`Adjoint`/`Transpose` — R-MEM11), BLAS-2/3 kernels (`rank1update!` R-NUM2, mixed-eltype R-NUM3, Givens explicit loop — R-NUM NB, fused weighted MGS — R-NUM NB, local scratch `block_reorthogonalize!`), copy-back `basistransform!` (no pointer-swap, keeps `k == m` — B-2/B-5), forward column-loop `popfirst!` (invalidates all views — R-MEM4), optional `KrylovKitCUDAExt.jl` (public CUDA API only, `CUDA = "5, 6"`, optional release helper — R-MEM7/R-MEM11), **`Project.toml` weakdeps/extensions/compat AND version bump `0.10.5 → 0.10.6`** (R-INT9) | `src/stridedbasis.jl` *(new)*, `ext/KrylovKitCUDAExt.jl` *(new)*, `Project.toml` (`[weakdeps]`/`[extensions]`/`[compat]` `CUDA = "5, 6"` + `version = "0.10.6"` — R-INT9; coordinate with S1 for `src/KrylovKit.jl` include & `StridedBasisSpec` export) |
+| **S6** | All new tests (`CopyInBasis`, `StridedBasis`, bit-identity + `snapshots_fdc8803.jl`, allocations, constructors, hazards), separate gated GPU test dir (no `CUDA` in CPU `test/Project.toml` — R-INT3), `testsetup.jl`, `test/Project.toml`, `test/runtests.jl`, `docs/make.jl` (add `man/basis_interface.md` page — R-INT3) | `test/basis/*.jl` *(new)*, `test/gpu/*.jl` *(new, gated)*, `test/testsetup.jl`, `test/Project.toml`, `test/runtests.jl`, `docs/make.jl` |
 
 *File overlap check*: Every file under `src/`, `ext/`, and `test/` belongs to **at most one** shard.
 
@@ -734,12 +766,12 @@ Stores Krylov vectors in pinned host RAM (`HostMatrix{S} <: AbstractMatrix{S}`, 
 All shards may code in parallel against these exact names and signatures:
 
 ```julia
-# Owned by S1 (src/KrylovKit.jl, src/orthonormal.jl, src/dense/{givens,reflector}.jl)
+# Owned by S1 (src/basisspec.jl included before algorithms.jl, src/KrylovKit.jl, src/orthonormal.jl, src/dense/{givens,reflector}.jl)
 abstract type AbstractBasisSpec end
 struct OrthonormalBasisSpec <: AbstractBasisSpec end
 allocate_basis(spec::AbstractBasisSpec, v::T, maxdim::Int) where {T}  # -> Basis{T} (empty, capacity maxdim)
-is_threadsafe_basis(b::Basis)::Bool
-copy_basis(b::Basis)                  # default: deepcopy(b)
+is_threadsafe_basis(b::Basis)::Bool   # concurrent `getindex` read-safe ONLY; false for device matrices
+copy_basis(b::Basis)                  # default: deepcopy(b); StridedBasis overrides explicitly
 truncate!(b::Basis, k::Int)
 setscaled!(b::Basis, i::Int, x, α::Number)
 pushscaled!(b::Basis, r, α::Number)    # does NOT mutate r
@@ -772,26 +804,36 @@ copy_factorization(state::ArnoldiFactorization)
 copy_factorization(state::GKLFactorization)
 copy_factorization(state::BiArnoldiFactorization)
 block_reorthogonalize!(R::Block{T}, V::Basis{T}) where {T}
+# 13 recurrence helpers in S3 (+ 6 golubyerecurrence in S4) accept `::Basis` instead of `::OrthonormalBasis`
 
-# Owned by S5 (src/stridedbasis.jl; exports `StridedBasisSpec` in S5 — NB-5)
+# Owned by S5 (src/stridedbasis.jl; exports `StridedBasisSpec` in S5 — NB-5; Project.toml version = "0.10.6")
 struct StridedBasisSpec <: AbstractBasisSpec end
-_is_device_matrix(data::AbstractMatrix)::Bool   # default false; true for CuMatrix in KrylovKitCUDAExt
-_ensure_buf!(b::StridedBasis)                   # lazy (n, maxdim) scratch for basistransform!
-_ensure_wbuf!(b::StridedBasis)                  # lazy length-n scratch for weighted projection / MGS
-_ensure_dUbuf!(b::StridedBasis)                 # lazy (maxdim, maxdim) device staging buffer for U
+function StridedBasis(
+    data::M, k::Int, proto::P,
+    weights::W = nothing;
+    hbuf::Union{Nothing, H} = nothing,
+) where {S <: Number, M <: AbstractMatrix{S}, P, W <: Union{Nothing, AbstractVector{<:Real}}, H <: AbstractVector{S}}
+    # Computes maxdim = size(data, 2), pre-caches colvecs::Vector{T} via wrapflat(proto, view(data, :, j)),
+    # allocates host hbuf (length maxdim) if omitted, sets wbuf = buf = dhbuf = dUbuf = nothing.
+    # Validates 0 <= k <= maxdim and (weights === nothing || length(weights) == size(data, 1)).
+end
+_is_device_matrix(data::AbstractMatrix)::Bool   # default false; unwraps SubArray/ReshapedArray/Adjoint/Transpose; true for CuMatrix in KrylovKitCUDAExt
+_ensure_buf!(b::StridedBasis)                   # lazy device-homogeneous (n, maxdim) scratch for basistransform!
+_ensure_wbuf!(b::StridedBasis)                  # lazy device-homogeneous length-n scratch for weighted projection
+_ensure_dUbuf!(b::StridedBasis)                 # lazy device-homogeneous (maxdim, maxdim) staging buffer for U
 flatstorage(x)              # -> Union{Nothing, AbstractVector} (Array{S,N} -> vec(x))
 flatcompatible(proto, x)    # -> Bool (checks length, eltype, device/space)
-wrapflat(prototype, col)    # -> zero-offset vector (CPU) / offset CuVector (GPU) aliasing `col`
-innerweights(x)             # -> Union{Nothing, AbstractVector} (same device as flatstorage(x); projection & MGS only)
+wrapflat(prototype, col)    # -> zero-offset Array{S,N}/Vector{S} (CPU, memoryrefoffset == 1 on 1.11+) / offset CuVector (GPU) aliasing `col`
+innerweights(x)             # -> Union{Nothing, AbstractVector{<:Real}} (same device as flatstorage(x); dense length-n, projection & fused MGS only)
 flatalloc(proto, maxdim)    # -> (n, maxdim) AbstractMatrix
 ```
 
 ### 9.3 Merge & Verification Order
 
-1. **Wave 1 (parallel)**: Merge **S1**, **S2**, **S3**, **S4** (S1 first if resolving `src/KrylovKit.jl` exports/includes, though files are disjoint). S1 exports **only** `AbstractBasisSpec` and `OrthonormalBasisSpec` (NB-5).
-2. **Wave 2**: Merge **S5** (`src/stridedbasis.jl` + 2-line wire-up in `src/KrylovKit.jl` adding `include("stridedbasis.jl")` and `export StridedBasisSpec`) — verify `StridedBasis` compiles and passes `test/basis/strided_basis.jl`.
-3. **Wave 3**: Merge **S6** (`test/basis/*.jl`, `test/testsetup.jl`).
-4. **Full gate on `cloudtop-2`** (`JULIA_NUM_THREADS=1` AND `JULIA_NUM_THREADS=4`): `test/runtests.jl` (incl. `aqua.jl` + all `test/basis/*`), plus downstream `Test.detect_ambiguities(MPSKit, KrylovKit)`.
+1. **Wave 1 (parallel)**: Merge **S1**, **S2**, **S3**, **S4** (S1 first for `src/basisspec.jl` + `src/KrylovKit.jl` exports/includes). S1 exports **only** `AbstractBasisSpec` and `OrthonormalBasisSpec` (NB-5).
+2. **Wave 2**: Merge **S5** (`src/stridedbasis.jl`, `ext/KrylovKitCUDAExt.jl`, `Project.toml` weakdeps + version bump `0.10.6`, plus 2-line wire-up in `src/KrylovKit.jl` adding `include("stridedbasis.jl")` and `export StridedBasisSpec`).
+3. **Wave 3**: Merge **S6** (`test/basis/*.jl`, `test/gpu/*.jl`, `test/testsetup.jl`, `test/Project.toml`, `test/runtests.jl`, `docs/make.jl`).
+4. **Wave K gate** (see §12.4 for exact remote commands): `cloudtop-2` (`JULIA_NUM_THREADS=1` AND `JULIA_NUM_THREADS=4`, `JULIA_NO_SYSIMAGE=1`) full suite + `Aqua`, plus `afeuerpfeil-gpu-1` `test/gpu/*.jl`. Then **push `master`** before starting Wave T!
 
 ---
 
@@ -800,7 +842,7 @@ flatalloc(proto, maxdim)    # -> (n, maxdim) AbstractMatrix
 | ID | Question | Impact / Owner |
 | :--- | :--- | :--- |
 | **OQ-1** | Should `AbstractBasisSpec`, `OrthonormalBasisSpec`, `StridedBasisSpec` be exported from `KrylovKit`, or kept qualified like `KrylovKit.Basis` / `KrylovKit.OrthonormalBasis`? | Public API surface (S1). Default recommendation: export the 3 `*Spec` symbols so users can write `eigsolve(...; basis = StridedBasisSpec())` without prefixing `KrylovKit.`. |
-| **OQ-2** | **Resolved for CPU `Array` / `TensorMap` by `tk-flat-feasibility`**: CPU `wrapflat` MUST return a zero-offset `Vector{S}` (on Julia 1.11+ `Base.wrap(Array, memoryref(parent(col).ref.mem, offset), (n,))` roots `Memory`, or fresh `unsafe_wrap(Memory{S}, ptr, n)` + `Base.wrap(Array, mem, (n,))` with parent ref when `memoryrefoffset == 1` is required as in `TensorKit` `StridedSubblocks`; on 1.10 `unsafe_wrap(Array, ptr, (n,))` with no pointer-swap in `basistransform!` — see §5.2 & §5.7, B-5). Remaining detail: verify Julia 1.10 CI behavior. | S5 (`src/stridedbasis.jl`). |
+| **OQ-2** | **Resolved for CPU `Array` / `TensorMap` (R-MEM1, B-5)**: CPU `wrapflat` MUST return a zero-offset `Array{S,N}`/`Vector{S}` pre-cached in `b.colvecs` (`unsafe_wrap(Memory{S}, pointer(data, (j-1)*n+1), n)` + `Base.wrap(Array, mem, size(proto))` on Julia ≥ 1.11 so `memoryrefoffset == 1`; `unsafe_wrap(Array, ptr, size(proto); own = false)` on 1.10; `MPSKit.wrap_mapping(handle, ptr, n)` at `storage.jl:195-200` for mmap). No pointer-swap in `basistransform!` (§5.7). Remaining detail: verify Julia 1.10 CI behavior. | S5 (`src/stridedbasis.jl`). |
 | **OQ-3** | **Resolved**: `CuArray` trait impls live in a new weakdep extension `KrylovKit/ext/KrylovKitCUDAExt.jl` (`[weakdeps]`/`[extensions]`/`[compat]` `CUDA = "5, 6"` in `Project.toml`); `TensorMap` trait impls live in `TensorKit/ext/TensorKitKrylovKitExt.jl` (NOT `MPSKit`, to avoid piracy); `GPUKrylovVec` lives in `MPSKit` ext. Remaining detail: verify `view(CuMatrix, :, j)` (`GPUArrays.derive`) offset handling with TensorKit CUDA exts at runtime on `gpu-cloudtop`. | S5 / Wave 2 (`KrylovKitCUDAExt.jl`) + downstream PRs. |
 | **OQ-4** | **Resolved by `tk-flat-feasibility`**: `TensorMap` with `InnerProductStyle(x) === EuclideanInnerProduct()` has contiguous flat storage; Abelian sectors (`Trivial`, `U1`, `Zn`, `FermionParity`) have Euclidean `inner == dot(t.data, s.data)`; non-Abelian (`SU2`, …) have per-block constant weight `dim(c)` on contiguous ranges (`TensorKit` `vectorinterface.jl:124-139`). `BlockTensorMap`, `SparseBlockTensorMap`, `AdjointTensorMap`, `DiagonalTensorMap`, and `BraidingTensor` keep `flatstorage = nothing` → `OrthonormalBasis`. | Downstream `TensorKitKrylovKitExt.jl`. |
 | **OQ-5** | When a user passes `StridedBasisSpec()` together with the default `orth = ModifiedGramSchmidt2()`, should `StridedBasis` run a contiguous column-loop MGS2 (preserving exact MGS2 orthogonality) or auto-switch/warn? | S5 & §5.8 benchmark gate. Recommendation: run contiguous column-loop MGS2 by default (still avoids `Vector{Vector}` pointer chasing), using `b.weights` when weighted (NB-4), and unlock single-`gemv` when `orth isa ClassicalGramSchmidt | ClassicalGramSchmidt2 | ClassicalGramSchmidtIR`. |
@@ -830,3 +872,146 @@ Summary of findings from the Goldfish audit of commit `eb92d4b` and how each was
 - **NB-7 (`biarnoldi.jl:352` conjugation)**: Noted that converting `MM[L+1, i] = inner(W[L+1], V[i])` to `project!!` over `V` requires `conj!` on the result (§7 #8, S4).
 - **NB-8 (`CopyInBasis` test hardening)**: Added distinct `u₀` for GKL `initialize!`, `Threads.Atomic` in-flight concurrency counter in `getindex` under 4 threads, and `LanczosIterator(...; keepvecs = false)` to `test/basis/copyin_basis.jl` (§8).
 - **NB-9 (`CUDA` compat & line citations)**: Set weakdep compat `CUDA = "5, 6"` (matching `QuantumSimulator/julia/Manifest.toml` CUDA `6.4.2`), fixed line citations (`arnoldi.jl:129→130`, `gkl.jl:179→178`, `blocklanczos.jl:100→100-103`, `lanczos.jl:332→331` / `369→368`, `golubye.jl:236→235` / `275→274`), and documented the `lsmr.jl:86-91` early-`α <= tol` ring-buffer edge case (§3.3).
+
+### Plan Review Round 2 (R-INT / R-MEM / R-NUM Resolution)
+
+| ID | Summary of Resolution | Spec Section(s) |
+| :--- | :--- | :--- |
+| **R-INT1** | Added `src/basisspec.jl` (S1) included before `algorithms.jl`; `allocate_basis(::OrthonormalBasisSpec)` stays in `orthonormal.jl`. | §2.1, §9.1, §9.2 |
+| **R-INT2** | Moved `bieigsolve` `basis` kwarg (`src/eigsolve/biarnoldi.jl:119-133`) from S2 to S4. | §9.1 |
+| **R-INT3** | Assigned `docs/make.jl`, `test/Project.toml`, `test/runtests.jl`, and gated `test/gpu/*.jl` (no `CUDA` in CPU test env) to S6. | §8, §9.1, §9.3 |
+| **R-INT4** | Wave T `TensorKit`: `[weakdeps]`/`[extensions]`/`[compat] KrylovKit="0.10.6"`, `test/Project.toml` fork source, no `CUDA` import in ext (dispatch `SubArray{S,1,<:Matrix}` vs generic `AbstractVector`), test files `test/other/krylovkit.jl` & `test/cuda/krylovkit.jl`. | §12.1 |
+| **R-INT5** | Wave M: attach storage-driven basis in `resolve_environment_solver(...; storage)` (not inside `_with_krylov_context`, which closes over outer `alg`). | §12.2 |
+| **R-INT6** | Wave M: `resolve_environment_solver(...; storage)` preserves explicit user basis; route `infinite_envs.jl:54,99,108-119`, `qp_envs.jl:156,469` (after `_qp_benvs`), `left_qp_sweep`, `exci_transfer_system` defaults. | §12.2 |
+| **R-INT7** | Wave M/TaSK: structural `==` resets `basis` to default in MPSKit `integrators.jl:35` and MPSKitTaSK `compat.jl:490`; TaSK `_retol` preserves `a.basis` (7-arg ctor when `hasproperty`). | §12.2 |
+| **R-INT8** | Wave M: `AdaptiveKrylov` struct/inner/outer ctors/both `adapt_solver` sites (247,260)/`Defaults.alg_eigsolve`; `QuasiparticleAnsatz` env solves via `qp_envs`, outer QP eigsolve stays `OrthonormalBasis` fallback. | §12.2 |
+| **R-INT9** | Fork version bumped `0.10.5 → 0.10.6` (S5 owns `Project.toml`); `[sources] KrylovKit` in `QuantumSimulator/julia/Project.toml` (root; `QSMPS` has no direct dep); test with `JULIA_NO_SYSIMAGE=1`. | header, §9.1, §9.2, §12.3, §12.4 |
+| **R-INT10** | Push-before-downstream-test order `K → push master → T → push main → M → push main → W`, with exact `cloudtop2-test-run` / `gpu-test-run` `--root` commands. | §9.3, §12.4 |
+| **R-INT11** | Bit-identity snapshots generated from `fdc8803` worktree on `cloudtop-2` at 1 thread as plain-text hex (`reinterpret(UInt64, x)`) + `VERSION`/BLAS metadata in `test/basis/snapshots_fdc8803.jl`; asserts guarded by `get_num_threads() == 1`; warm up before `@allocated`. | §1.3, §8 |
+| **R-INT NB** | Frozen `StridedBasis` ctor (§9.2); MPSKitTaSK suite in M/W gate (§12.4); `ScratchOutputOperator` + `StridedBasis` test (§12.2); Aqua piracy rule (`GPUKrylovVec` only, §12.2); `Threads.nthreads() == 4` assertion in 4-thread gate (§1.3, §8). | §1.3, §8, §9.2, §12.2, §12.4 |
+| **R-MEM1** | Pre-cached `colvecs::Vector{T}` (zero per-`getindex` alloc/finalizer); per-Julia-version zero-offset CPU recipe (`unsafe_wrap(Memory{S}, ...)` + `Base.wrap` on 1.11+, `unsafe_wrap(Array, ...)` on 1.10, `wrap_mapping` at `storage.jl:195-200` for mmap); assert `memoryrefoffset == 1`; `TensorKit` `wrapflat` rejects `SubArray`/nonzero-offset `Array`. | §5.1, §5.2, §5.3, §8, §12.1 |
+| **R-MEM2** | Explicit `copy_basis(::StridedBasis)` and `Base.deepcopy_internal` (fresh `flatalloc`, copy `1:k`, rebuild `colvecs`, share `proto`/`weights`, scratch `nothing`); zero-aliasing tests. | §4.4, §5.3, §8, §9.1 |
+| **R-MEM3** | `getindex` liveness contract raised to `≥ 2 * bs_max` live slots for `BlockLanczos` (`blocklanczos.jl:248-259`); small-pool bases must return copies. | §4.1 |
+| **R-MEM4** | `StridedBasis` `popfirst!` uses forward column-by-column loop (no overlapping `copyto!`, UB on CUDA), invalidates all outstanding views; test `k = 5` CPU+GPU. | §4.1, §5.4, §8 |
+| **R-MEM5** | Dense length-`n` `innerweights` stays `StridedBasis` contract (`0.0` gap weights OK, zero-init padding); `MPSKit` uses RLE `_KrylovBlockWeights` inside custom kernels. | §5.1, §8, §12.2 |
+| **R-MEM6** | `StridedBasis` struct finalized: `dUbuf::Union{Nothing,M}`, device-homogeneous (`data`/`buf`/`wbuf`/`dhbuf`/`dUbuf` same device, `hbuf` on host), local scratch for `block_reorthogonalize!`, `HostStagedBasis` separate `Basis` subtype. | §5.1, §5.4, §12.2 |
+| **R-MEM7** | GPU `StridedBasis` single-task/single-stream; `is_threadsafe_basis` means concurrent `getindex` read-safe only (`false` for device matrices); no graph-capture of `project!!`/`_ensure_buf!`; optional release helper in CUDA ext; `HostStagedBasis` uses `_PinnedHostBuf` + ctx checks + `GC.@preserve` + `CuEvent`. | §4.5, §5.1, §12.2 |
+| **R-MEM8** | `MmapBasis`: `preallocate = true` always (incl. lazy `buf`), `wrap_mapping`, tmpfs warning, `pop!` copies out, not fork-safe, test ENOSPC + `live_mappings()` baseline after GC. | §12.2 |
+| **R-MEM9** | `StridedBasis` kernels never spawn Julia threads and never set BLAS threads globally; callers using threaded outer loops set `BLAS.set_num_threads(1)`. | §5.1 |
+| **R-MEM10** | Never `unsafe_free!`/`_free_temp_gpu_tensor!` a `TensorMap` wrapping a `StridedBasis` column (guard offset≠0 / `mightalias`); `HostStagedBasis` uses custom `Float64`-accumulated reduction kernel for `project!!`/`orthogonalize!!` (`unproject!!`/`basistransform!` stay in `S`). | §12.2 |
+| **R-MEM11** | `KrylovKitCUDAExt` uses public CUDA API only (`CuMatrix`, `copyto!`, `mul!`, `view`) for `CUDA = "5, 6"`; `_is_device_matrix` unwraps `SubArray`/`ReshapedArray`/`Adjoint`/`Transpose` via `parent`. | §5.1, §9.1, §9.2 |
+| **R-MEM NB** | `keepvecs = false` allocates `maxdim = 2`; `weights` eltype `real(S)`; `Array{S,N}` `wrapflat` keeps `size(proto)`; guard `length(r) == 0`; fixed `storage.jl` citation `125-146 → 195-200`. | §3.4, §4.1, §5.1, §5.2, §5.4 |
+| **R-NUM1** | Generalized all 19 recurrence helpers `::OrthonormalBasis` → `::Basis` (13 in S3 + 6 `golubyerecurrence` in S4); removed `golubye.jl:235-239,274-278` from §7 #8; kept `66-69,81-84,285-292`. | §4.2, §7 #8, §9.1, §9.2 |
+| **R-NUM2** | `StridedBasis` `rank1update!` formula: `mul!(Vr, reshape(flatstorage(y), :, 1), x', α, iszero(β) ? false : β)` (or `ger!`/`gerc!` + `fill!` on `β == 0`); stage `x` into `dhbuf` on device. | §5.4 |
+| **R-NUM3** | Mixed-eltype handling (real basis × complex coeff): fast path only on matching eltype & `flatcompatible`, else real/imag split or generic fallback; test real nonsymmetric `eigsolve`/`bieigsolve` with complex eigenvalues CPU+GPU. | §5.4, §8 |
+| **R-NUM4** | `LSMR` early-termination ring-buffer fix: `lsmr.jl:81` `view(Vv, 1:length(V))`, `lsmr.jl:87` `if length(V) < K`; added to D-U4 fixes + `hazards.jl`. | §1.3, §3.3, §7, §8, §9.1 |
+| **R-NUM5** | Precise bit-identity exceptions: keep `biarnoldi.jl:352` as manual `inner(W[L+1], V[i])` loop (exact bit-identity); kernelize `351` & others; clarified GKL/`prevpow` scope. | §1.3, §7 #8, §8, §9.1 |
+| **R-NUM NB** | Weighted MGS fused single-pass loop (`s = Σ conj(q_i) w_i v_i`, no `wbuf`); Givens explicit loop (do NOT use `BLAS.rot!`); local scratch for `block_reorthogonalize!`; 5-arg `BiArnoldiIterator` kept; `deprecated.jl` untouched; Aqua arities distinct. | §2.1, §2.6, §5.1, §5.4, §8 |
+
+---
+
+## 12. Downstream Waves T / M / W (Normative)
+
+This section is **normative** for the downstream repos implementing Decision `D-U3` (`TensorKit.jl`, `MPSKit.jl`, `MPSKitTaSK.jl`, and `QuantumSimulator/julia`).
+
+### 12.1 Wave T — `TensorKit.jl` (`ext/TensorKitKrylovKitExt.jl`)
+
+- **`Project.toml` (`R-INT4`)**: Add `[weakdeps] KrylovKit = "0b1a1467-8014-51b9-945f-bf0ae24f4b77"`, `[extensions] TensorKitKrylovKitExt = "KrylovKit"`, `[compat] KrylovKit = "0.10.6"`.
+- **`test/Project.toml` (`R-INT4`)**: Add `KrylovKit` dep and `[sources] KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "master"}` (available only after Wave K pushes `master` — §12.4).
+- **No `CUDA` import (`R-INT4`)**: `TensorKitKrylovKitExt` MUST NOT import `CUDA`. Dispatch `wrapflat` on `col::SubArray{S,1,<:Matrix}` (CPU: rejected with `ArgumentError`!) vs `col::Array{S,1}` (CPU: MUST have `Base.memoryrefoffset(col.ref) == 1` on Julia ≥ 1.11, else `ArgumentError` — `R-MEM1`) vs generic `col::AbstractVector` (GPU offset `CuVector` passthrough via `GPUArrays.derive`).
+- **Traits**: Define `flatstorage`, `flatcompatible`, `wrapflat`, `innerweights` for `TensorMap` gated strictly on `InnerProductStyle(x) === EuclideanInnerProduct()`. Abelian sectors (`Trivial`, `U1`, `Zn`, `FermionParity`) return `innerweights = nothing`; non-Abelian sectors (`SU2`, …) return dense real `dim(c)` weights per block (cached per space). `BlockTensorMap`, `SparseBlockTensorMap`, `AdjointTensorMap`, `DiagonalTensorMap`, `BraidingTensor` keep `flatstorage = nothing`.
+- **Tests (`R-INT4`)**: `test/other/krylovkit.jl` (CPU: abelian/SU2/fermionic `inner` equality, `memoryrefoffset == 1`, `SubArray`/nonzero-offset rejection, permute/transpose on wrapped columns, `StridedBasis` `eigsolve`/`linsolve` vs `OrthonormalBasis`) and `test/cuda/krylovkit.jl` (GPU on `afeuerpfeil-gpu-1`).
+
+### 12.2 Wave M — `MPSKit.jl` (+ `MPSKitTaSK.jl` compat)
+
+- **Storage-driven basis selection (`R-INT5`, `R-INT6`)**:
+  - Do **NOT** attach bases inside `_with_krylov_context` (`src/algorithms/krylov_dispatch.jl:182-227`): its callback closes over the outer `alg`, so replacing `alg` inside has no effect.
+  - Add `storage` kwarg to `resolve_environment_solver(alg, below, operator, above; storage = MemoryStorage())` (`src/environments/abstract_envs.jl:158-164`).
+  - Map `MemoryStorage` → default (`OrthonormalBasisSpec()`), `DiskStorage` → `MmapBasisSpec`, `HostEnvStorage` → `HostStagedBasisSpec`.
+  - Attach the storage-driven basis **only** when `alg.basis isa OrthonormalBasisSpec` (default) — preserve any explicit user basis.
+  - Route `infinite_envs.jl:54,99,108-119` through `resolve_environment_solver(...; storage)`.
+  - In `qp_envs.jl:156,469`, call `resolve_environment_solver` **after** `_qp_benvs` with `storage = envs.storage`.
+  - Pass storage from `left`/`lenvs` in `left_qp_sweep` (`qp_envs.jl:135-144`); keep `exci_transfer_system` defaults.
+- **Structural `==` and `_retol` (`R-INT7`)**:
+  - In `MPSKit` `src/algorithms/timestep/integrators.jl:35` and `MPSKitTaSK` `src/TaSK/compat.jl:490`, compare algorithms with `basis` reset to default (`KrylovKit.OrthonormalBasisSpec()`).
+  - In `MPSKitTaSK` `src/TaSK/compat.jl:478-479` (`_retol`), preserve `a.basis` using the 7-arg positional constructor when `hasproperty(a, :basis)`.
+- **`AdaptiveKrylov` and `QuasiparticleAnsatz` (`R-INT8`)**:
+  - Add trailing `basis` field + type parameter to `AdaptiveKrylov` (`src/utility/dynamictols.jl`), updating the inner constructor (`:184-203`), outer/kwarg constructors, both `adapt_solver` return sites (`:247,260`), and `Defaults.alg_eigsolve`.
+  - `QuasiparticleAnsatz`: environment solves pick storage-driven basis via `qp_envs`; outer eigsolve on QP vectors stays on the `OrthonormalBasis` fallback (no `flatstorage` for QP vectors).
+- **`MmapBasis` (`R-MEM8`)**:
+  - Backed by `MmapStorage` with **`preallocate = true` always** (sparse mappings can raise `SIGBUS`).
+  - Lazy `buf` MUST go through the same preallocating helper (`similar(MmapStorage)` drops `preallocate`).
+  - Reshape via refcounted `MPSKit.wrap_mapping(handle, ptr, n)` (`src/environments/storage.jl:195-200`).
+  - Document tmpfs warning and non-fork-safety; `pop!` MUST copy out (otherwise a leaked view pins the entire unlinked file).
+  - Tests: verify `ENOSPC` handling and that `live_mappings()` returns to baseline after GC.
+- **`HostStagedBasis` (`R-MEM5`, `R-MEM6`, `R-MEM7`, `R-MEM10`)**:
+  - Separate `Basis` subtype in `MPSKitCUDAExt` (NOT a `StridedBasis` alias).
+  - Uses `_PinnedHostBuf` with CUDA context checks, `GC.@preserve`, and `CuEvent` waits.
+  - Uses RLE `_KrylovBlockWeights` inside custom `Float64`-accumulated reduction kernels (`ext/mpskit_krylov_vec.jl`) for `project!!` / `orthogonalize!!` (cuBLAS cannot accumulate `Float32` in `Float64`); `unproject!!` / `basistransform!` stay in `S`.
+  - **Aqua piracy rule (`R-INT NB`)**: `MPSKit` defines KrylovKit traits **only** on `GPUKrylovVec` (never on `TensorMap`, which belongs to `TensorKitKrylovKitExt`).
+- **GPU freeing guard (`R-MEM10`)**: Never call `unsafe_free!` / `_free_temp_gpu_tensor!` on a `TensorMap` wrapping a `StridedBasis` column (shared `Managed` allocation would free the whole basis!). Guard `_free_temp_gpu_tensor!` to skip when `offset != 0` or `mightalias`.
+- **Tests**: Environment solves with `MmapBasis`/`HostStagedBasis` match `MemoryStorage` to tolerance; peak-RSS / VRAM checks; **`ScratchOutputOperator` + `StridedBasis`** test (`R-INT NB`); `MPSKitTaSK` suite (`R-INT NB`).
+
+### 12.3 Wave W — `QuantumSimulator/julia`
+
+- **Root `[sources]` (`R-INT9`)**: Add `KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "master"}` in `QuantumSimulator/julia/Project.toml` (root workspace only — `QSMPS/Project.toml` has no direct `KrylovKit` dep; `QSEDOracle` and `LatticeSymmetries` inherit it from the root manifest). `TensorKit` and `MPSKit` already point to the forks on `rev = "main"`.
+- **Sysimage note (`R-INT9`)**: `tools/sysimage_discovery.jl` includes `:KrylovKit` and `:TensorKit` in the Layer-1 base sysimage (`qs_base_sysimage.so`). During K/T/M/W validation before rebuilding the sysimage, always pass `JULIA_NO_SYSIMAGE=1`.
+- **Verification**: Re-resolve `Manifest.toml`, run `QSEDOracle`, `QSMPS`, `MPSKitTaSK`, and `Test.detect_ambiguities(MPSKit, KrylovKit)` on `cloudtop-2`.
+
+### 12.4 Push-Before-Downstream-Test Order & Remote Commands (`R-INT10`)
+
+`cloudtop2-test-run --root ~/wt/<Repo>` and `gpu-test-run --root ~/wt/<Repo>` stage **only that single repo**, so downstream `[sources]` pull upstream from `origin`. Required sequence:
+
+```text
+Wave K (test) → push origin/master → Wave T (test) → push origin/main → Wave M (test) → push origin/main → Wave W (test)
+```
+
+Exact remote commands (verified against `cloudtop2-test-run --help` and `gpu-test-run --help`):
+
+```bash
+# 0. One-time fdc8803 bit-identity snapshot generation on cloudtop-2 (1 thread, plain-text hex)
+cloudtop2-test-run --root ~/wt/kk-snap-fdc8803 --timeout 600 -- \
+  env JULIA_NUM_THREADS=1 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/gen_snapshots_fdc8803.jl
+
+# 1. Wave K — KrylovKit.jl (1 thread + 4 threads on cloudtop-2, GPU on afeuerpfeil-gpu-1)
+cloudtop2-test-run --root ~/wt/KrylovKit.jl --timeout 600 -- \
+  env JULIA_NUM_THREADS=1 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl
+cloudtop2-test-run --root ~/wt/KrylovKit.jl --timeout 600 -- \
+  env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl
+gpu-test-run --root ~/wt/KrylovKit.jl --timeout 600 -- \
+  env JULIA_NUM_THREADS=1 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test/gpu test/gpu/runtests.jl
+# → git -C ~/wt/KrylovKit.jl push origin master
+
+# 2. Wave T — TensorKit.jl (after KrylovKit master pushed)
+cloudtop2-test-run --root ~/wt/TensorKit.jl --timeout 900 -- \
+  env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl other/krylovkit
+gpu-test-run --root ~/wt/TensorKit.jl --timeout 900 -- \
+  env JULIA_NUM_THREADS=1 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl cuda/krylovkit
+# → git -C ~/wt/TensorKit.jl push origin main
+
+# 3. Wave M — MPSKit.jl (after KrylovKit master + TensorKit main pushed)
+cloudtop2-test-run --root ~/wt/MPSKit.jl --timeout 900 -- \
+  env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl
+gpu-test-run --root ~/wt/MPSKit.jl --timeout 900 -- \
+  env JULIA_NUM_THREADS=1 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl
+# → git -C ~/wt/MPSKit.jl push origin main
+
+# 4. Wave M/W — MPSKitTaSK.jl compat & QuantumSimulator workspace
+cloudtop2-test-run --root ~/wt/MPSKitTaSK.jl --timeout 600 -- \
+  env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=test test/runtests.jl
+cloudtop2-test-run --root ~/projects/QuantumSimulator/julia --timeout 900 -- \
+  env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=. QSEDOracle/test/runtests.jl
+cloudtop2-test-run --root ~/projects/QuantumSimulator/julia --timeout 900 -- \
+  env JULIA_NUM_THREADS=4 JULIA_NO_SYSIMAGE=1 \
+  ~/bin/julia --startup-file=no --project=. QSMPS/test/runtests.jl --fast
+```
