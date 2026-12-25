@@ -281,3 +281,79 @@ end
         CUDA.synchronize()
     end
 end
+
+@testset "GPU eager release! / release_basis! return CUDA memory without GC" begin
+    # Verify StridedBasis rmul!(Givens) does NOT allocate the full (n, maxdim) buf
+    n_g, maxdim_g = 1024, 16
+    b_g = allocate_basis(StridedBasisSpec(), CUDA.zeros(Float32, n_g), maxdim_g)
+    for j in 1:4
+        push!(b_g, CUDA.randn(Float32, n_g))
+    end
+    @test b_g.buf === nothing && b_g.wbuf === nothing
+    rmul!(b_g, LinearAlgebra.Givens{Float32}(1, 3, 0.6f0, 0.8f0))
+    @test b_g.wbuf !== nothing && length(b_g.wbuf) == n_g
+    @test b_g.buf === nothing
+    KrylovKit.release_basis!(b_g)
+    @test b_g.wbuf === nothing && b_g.buf === nothing && b_g.k == 0 && isempty(b_g.colvecs)
+
+    # Verify release!(::CuArray) skips derived column views (including column 1, offset == 0)
+    M_parent = CUDA.zeros(Float32, 64, 4)
+    col1 = view(M_parent, :, 1)
+    col2 = view(M_parent, :, 2)
+    @test col1.offset == 0 && sizeof(col1) < col1.maxsize
+    KrylovKit.release!(col1) # must be a no-op
+    KrylovKit.release!(col2) # must be a no-op
+    @test Array(M_parent) == zeros(Float32, 64, 4)
+    KrylovKit.release!(M_parent)
+
+    # Measure CUDA.used_memory() drop WITHOUT GC for plain CuVector-backed GMRES & eigsolve
+    # with StridedBasisSpec() and large vectors so pool/allocator tracking is unmistakable.
+    CUDA.synchronize()
+    GC.gc()
+    n_big = 2_000_000 # ~8 MiB per Float32 vector, ~128 MiB for krylovdim=16 basis
+    diag_d = CUDA.fill(2.0f0, n_big)
+    op = x -> diag_d .* x
+    b_rhs = CUDA.randn(Float32, n_big)
+    x0 = CUDA.zeros(Float32, n_big)
+
+    # Warmup once so JIT & allocator caches settle
+    linsolve(op, b_rhs, x0, GMRES(; krylovdim = 4, maxiter = 1, tol = 1.0f-3, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    eigsolve(op, b_rhs, 1, :SR, Lanczos(; krylovdim = 4, maxiter = 1, tol = 1.0f-3, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    CUDA.synchronize()
+    GC.gc()
+
+    mem_before_gmres = CUDA.used_memory()
+    sol_g, info_g = linsolve(op, b_rhs, x0, GMRES(; krylovdim = 12, maxiter = 2, tol = 1.0f-4, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    CUDA.synchronize()
+    mem_after_gmres = CUDA.used_memory()
+    # Basis (~96 MiB) + scratch must be released on return without calling GC.gc()!
+    @test info_g.converged == 1
+    @test mem_after_gmres - mem_before_gmres < 40 * 1024 * 1024 # << 96 MiB basis
+
+    mem_before_eig = CUDA.used_memory()
+    vals_e, vecs_e, info_e = eigsolve(op, b_rhs, 1, :SR, Lanczos(; krylovdim = 12, maxiter = 2, tol = 1.0f-4, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    CUDA.synchronize()
+    mem_after_eig = CUDA.used_memory()
+    @test info_e.converged >= 1
+    @test mem_after_eig - mem_before_eig < 40 * 1024 * 1024 # << 96 MiB basis
+
+    # Direct release! / release_basis! drops CUDA.used_memory() immediately without GC
+    b_drop = allocate_basis(StridedBasisSpec(), CUDA.zeros(Float32, n_big), 12)
+    CUDA.synchronize()
+    mem_with_basis = CUDA.used_memory()
+    KrylovKit.release_basis!(b_drop)
+    CUDA.synchronize()
+    mem_after_drop = CUDA.used_memory()
+    @test mem_with_basis - mem_after_drop >= 90 * 1024 * 1024 # ~96 MiB returned immediately!
+
+    v_drop = CUDA.zeros(Float32, n_big)
+    CUDA.synchronize()
+    mem_with_vec = CUDA.used_memory()
+    KrylovKit.release!(v_drop)
+    CUDA.synchronize()
+    mem_after_vec = CUDA.used_memory()
+    @test mem_with_vec - mem_after_vec >= 7 * 1024 * 1024 # ~8 MiB returned immediately!
+
+    # Keep live inputs untouched and free test scratch cleanly
+    @test length(b_rhs) == n_big && length(sol_g) == n_big && length(vecs_e[1]) == n_big
+end

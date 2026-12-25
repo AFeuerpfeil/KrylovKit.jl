@@ -89,8 +89,19 @@ function KrylovKit.release!(x::CuArray)
     return nothing
 end
 
-function KrylovKit.release_basis!(b::KrylovKit.StridedBasis{<:Any, <:Any, <:CuMatrix})
+function KrylovKit.release_basis!(b::KrylovKit.StridedBasis{T, S, M}) where {T, S, M <: CuArray{S, 2}}
     release_scratch!(b)
+    # `b.colvecs` holds `maxdim` derived CuVector views sharing `b.data.data` (DataRef),
+    # keeping `rc == 1 + maxdim`. Freeing `b.data` alone only decrements `rc` by 1 and
+    # leaks the DeviceMemory until GC! Free each owned column view that shares `b.data`'s
+    # DataRef first (bypassing `_free_owned_cuarray!`, which intentionally skips derived
+    # views for standalone `release!`), then free `b.data` itself so `rc` drops to 0.
+    d_rc = b.data.data.rc
+    for c in b.colvecs
+        if c isa CuArray && c.data.rc === d_rc
+            CUDA.unsafe_free!(c)
+        end
+    end
     _free_owned_cuarray!(b.data)
     empty!(b.colvecs)
     b.k = 0
