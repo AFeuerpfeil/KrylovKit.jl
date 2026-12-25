@@ -48,11 +48,12 @@ function KrylovKit.flatalloc(proto::CuArray{S}, maxdim::Int) where {S <: Number}
 end
 
 function _free_owned_cuarray!(x::CuArray)
-    # Column 1 of a StridedBasis matrix also has `x.offset == 0` while sharing `x.data`
-    # (`DataRef`) with the parent matrix! Only free when `x` spans the full backing buffer
-    # (note: CUDA.unsafe_free! drops one DataRef refcount; checking `sizeof(x) == x.maxsize`
-    # avoids prematurely decrementing a derived column-1 view's refcount).
-    if x.offset == 0 && sizeof(x) == x.maxsize
+    # Column 1 of a StridedBasis matrix, zero-length views, and full-span derived views
+    # (vec/reshape/reinterpret) can also have `x.offset == 0` while sharing `x.data`
+    # (`DataRef`) with another live CuArray. Only free when `x` is non-empty, starts at
+    # offset 0, spans the entire backing buffer, and is the sole owner (`rc == 1`).
+    # Relies on CUDACore/GPUArrays internals (`x.offset`, `x.maxsize`, `x.data.rc.count`).
+    if sizeof(x) > 0 && x.offset == 0 && sizeof(x) == x.maxsize && x.data.rc.count[] == 1
         CUDA.unsafe_free!(x)
     end
     return nothing
@@ -89,22 +90,27 @@ function KrylovKit.release!(x::CuArray)
     return nothing
 end
 
-function KrylovKit.release_basis!(b::KrylovKit.StridedBasis{T, S, M}) where {T, S, M <: CuArray{S, 2}}
-    release_scratch!(b)
-    # `b.colvecs` holds `maxdim` derived CuVector views sharing `b.data.data` (DataRef),
-    # keeping `rc == 1 + maxdim`. Freeing `b.data` alone only decrements `rc` by 1 and
-    # leaks the DeviceMemory until GC! Free each owned column view that shares `b.data`'s
-    # DataRef first (bypassing `_free_owned_cuarray!`, which intentionally skips derived
-    # views for standalone `release!`), then free `b.data` itself so `rc` drops to 0.
-    d_rc = b.data.data.rc
+function KrylovKit._release_colview!(cv::CuArray)
+    sizeof(cv) > 0 && CUDA.unsafe_free!(cv)
+    return nothing
+end
+
+function KrylovKit._release_basis_storage!(b::KrylovKit.StridedBasis, data::CuMatrix)
+    # `b.colvecs` holds `maxdim` derived views sharing `data.data` (DataRef), keeping
+    # `rc == 1 + maxdim`. Freeing `data` alone only decrements `rc` by 1 and leaks the
+    # DeviceMemory until GC! Free each owned column view via `_release_colview!` first
+    # (allowing wrapped types such as CuTensorMap to release their inner view), then free
+    # `data` itself once `rc` drops to 1. Dispatched on `data::CuMatrix` rather than a
+    # UnionAll `StridedBasis` signature to avoid subtyping traps against core `release_basis!`.
+    d_rc = data.data.rc
     for c in b.colvecs
-        if c isa CuArray && c.data.rc === d_rc
-            CUDA.unsafe_free!(c)
+        if c isa CuArray
+            c.data.rc === d_rc && KrylovKit._release_colview!(c)
+        else
+            KrylovKit._release_colview!(c)
         end
     end
-    _free_owned_cuarray!(b.data)
-    empty!(b.colvecs)
-    b.k = 0
+    _free_owned_cuarray!(data)
     return nothing
 end
 

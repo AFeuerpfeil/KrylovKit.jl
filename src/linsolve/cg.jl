@@ -8,8 +8,8 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
     r = scale(b, one(T))
     r = iszero(α₀) ? r : add!!(r, x₀, -α₀)
     r_new = add!!(r, y₀, -α₁)
-    _release_if_unaliased!(r, r_new, b, x₀)
-    _release_if_unaliased!(y₀, r_new, b, x₀)
+    _release_if_unaliased!(r, (r_new, b, x₀))
+    _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
     x = scale!!(zerovector(r), x₀, 1)
     normr = norm(r)
@@ -46,7 +46,7 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
     β = ρ / ρold
     numops += 1
     numiter += 1
-    release!(q)
+    _release_if_unaliased!(q, (p, r, x, b, x₀))
     q = nothing
 
     if normr < tol
@@ -55,7 +55,7 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
             * norm of residual = $(normres2string(normr))
             * number of operations = $numops"""
         end
-        release!(p)
+        _release_if_unaliased!(p, (r, x, b, x₀))
         return (x, ConvergenceInfo(1, r, normr, numiter, numops))
     end
     if alg.verbosity >= EACHITERATION_LEVEL
@@ -72,14 +72,14 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
             α = ρ / inner(p, q)
             x = add!!(x, p, α)
             r = add!!(r, q, -α)
-            release!(q)
+            _release_if_unaliased!(q, (p, r, x, b, x₀))
             q = nothing
             normr = norm(r)
             if normr < tol # recompute to account for buildup of floating point errors
                 r = scale!!(r, b, 1)
                 Ax = apply(operator, x, α₀, α₁)
                 r = add!!(r, Ax, -1)
-                _release_if_unaliased!(Ax, r, x, b, x₀, p)
+                _release_if_unaliased!(Ax, (r, x, b, x₀, p))
                 normr = norm(r)
                 ρ = normr^2
                 β = zero(β) # restart CG
@@ -111,8 +111,8 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
             end
         end
     finally
-        _release_if_unaliased!(p, x, r, b, x₀)
-        q !== nothing && _release_if_unaliased!(q, x, r, b, x₀)
+        _release_if_unaliased!(p, (x, r, b, x₀))
+        q !== nothing && _release_if_unaliased!(q, (x, r, b, x₀))
     end
     error("unreachable")
 end

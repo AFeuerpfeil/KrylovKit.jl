@@ -296,7 +296,8 @@ end
     KrylovKit.release_basis!(b_g)
     @test b_g.wbuf === nothing && b_g.buf === nothing && b_g.k == 0 && isempty(b_g.colvecs)
 
-    # Verify release!(::CuArray) skips derived column views (including column 1, offset == 0)
+    # Verify release!(::CuArray) skips derived column views (including column 1, offset == 0),
+    # maxdim == 1 column-1 views, zero-length views (n == 0), and full-span vec/reshape views.
     M_parent = CUDA.zeros(Float32, 64, 4)
     col1 = view(M_parent, :, 1)
     col2 = view(M_parent, :, 2)
@@ -306,11 +307,63 @@ end
     @test Array(M_parent) == zeros(Float32, 64, 4)
     KrylovKit.release!(M_parent)
 
+    M_one = CUDA.zeros(Float32, 64, 1)
+    col_one = view(M_one, :, 1)
+    @test col_one.offset == 0 && sizeof(col_one) == col_one.maxsize && col_one.data.rc.count[] == 2
+    KrylovKit.release!(col_one) # must be a no-op (rc == 2)
+    @test col_one.data.rc.count[] == 2 && M_one.data.rc.count[] == 2
+    @test Array(M_one) == zeros(Float32, 64, 1)
+    KrylovKit.release!(col_one)
+    CUDA.unsafe_free!(col_one)
+    KrylovKit.release!(M_one)
+
+    M_zero = CUDA.zeros(Float32, 0, 4)
+    col_zero = view(M_zero, :, 1)
+    @test sizeof(M_zero) == 0 && sizeof(col_zero) == 0
+    KrylovKit.release!(col_zero) # must be a no-op (sizeof == 0)
+    KrylovKit.release!(M_zero) # must be a no-op (sizeof == 0)
+
+    M_vec = CUDA.zeros(Float32, 32, 8)
+    v_full = vec(M_vec)
+    r_full = reshape(M_vec, 16, 16)
+    @test v_full.offset == 0 && sizeof(v_full) == v_full.maxsize && v_full.data.rc.count[] == 3
+    KrylovKit.release!(v_full) # must be a no-op (rc == 3)
+    KrylovKit.release!(r_full) # must be a no-op (rc == 3)
+    @test M_vec.data.rc.count[] == 3
+    @test Array(M_vec) == zeros(Float32, 32, 8)
+    CUDA.unsafe_free!(v_full)
+    CUDA.unsafe_free!(r_full)
+    KrylovKit.release!(M_vec)
+
+    # N >= 2 CuArray prototype: proto must stay live after initialize/expand!, intermediate
+    # wrapflat `col` views must not leak refcounts, and release_basis! must free VRAM w/o GC.
+    CUDA.synchronize()
+    GC.gc()
+    n_big = 2_000_000 # ~8 MiB per Float32 vector, ~96 MiB for krylovdim=12 basis
+    proto_2d = CUDA.randn(Float32, 1000, 2000) # 2M elements (~8 MiB)
+    op_2d = x -> 2.0f0 .* x
+    it_2d = ArnoldiIterator(op_2d, proto_2d; basis = StridedBasisSpec(), maxdim = 12)
+    CUDA.synchronize()
+    mem_before_2d = CUDA.used_memory()
+    fact_2d = initialize(it_2d; verbosity = SILENT_LEVEL)
+    expand!(it_2d, fact_2d; verbosity = SILENT_LEVEL)
+    @test fact_2d.V.data.data.rc.count[] == 1 + fact_2d.V.maxdim # no leaked intermediate `col`!
+    @test Array(vec(fact_2d.V.proto)[1:4]) isa Vector{Float32} # proto still live!
+    CUDA.synchronize()
+    mem_with_2d = CUDA.used_memory()
+    @test mem_with_2d - mem_before_2d >= 90 * 1024 * 1024
+    KrylovKit.release_basis!(fact_2d.V)
+    KrylovKit.release_basis!(fact_2d.V) # idempotent double release
+    CUDA.synchronize()
+    mem_after_2d = CUDA.used_memory()
+    @test mem_with_2d - mem_after_2d >= 90 * 1024 * 1024
+    KrylovKit.release!(fact_2d.r)
+    KrylovKit.release!(proto_2d)
+
     # Measure CUDA.used_memory() drop WITHOUT GC for plain CuVector-backed GMRES & eigsolve
     # with StridedBasisSpec() and large vectors so pool/allocator tracking is unmistakable.
     CUDA.synchronize()
     GC.gc()
-    n_big = 2_000_000 # ~8 MiB per Float32 vector, ~128 MiB for krylovdim=16 basis
     diag_d = CUDA.fill(2.0f0, n_big)
     op = x -> diag_d .* x
     b_rhs = CUDA.randn(Float32, n_big)

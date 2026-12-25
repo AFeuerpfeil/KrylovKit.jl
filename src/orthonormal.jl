@@ -148,8 +148,8 @@ _use_multithreaded_array_kernel(::Type{<:Basis}, ::Type) = false
     return false
 end
 
-_basis_contains_ref(b::OrthonormalBasis, x) = _vec_contains_ref(b.basis, x)
-_basis_contains_ref(::Basis, _) = false
+@inline _basis_contains_ref(b::OrthonormalBasis, x) = _vec_contains_ref(b.basis, x)
+@inline _basis_contains_ref(::B, _) where {B <: Basis} = !copies_on_push(B)
 
 @inline function _replace_slot!(b::OrthonormalBasis, i::Int, v)
     old = b.basis[i]
@@ -162,7 +162,7 @@ end
     return b
 end
 
-@inline function _release_if_unaliased!(x, keeps...)
+@inline function _release_if_unaliased!(x, keeps::Tuple)
     _contains_id(x, keeps) || release!(x)
     return nothing
 end
@@ -199,7 +199,7 @@ function truncate!(b::OrthonormalBasis, k::Int)
     return b
 end
 
-function release_basis!(b::OrthonormalBasis)
+@inline function release_basis!(b::OrthonormalBasis)
     @inbounds for i in eachindex(b.basis)
         release!(b.basis[i])
     end

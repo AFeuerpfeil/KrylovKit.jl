@@ -40,12 +40,12 @@ copy_factorization(state::ArnoldiFactorization) = ArnoldiFactorization(
     state.k, copy_basis(state.V), copy(state.H), deepcopy(state.r)
 )
 
-function _release_fact!(state::ArnoldiFactorization, keep...)
+@inline function _release_fact!(state::ArnoldiFactorization, keeps::Tuple = ())
     V = state.V
     old_r = state.r
     r_aliased = _basis_contains_ref(V, old_r)
     release_basis!(V)
-    if !r_aliased && !_contains_id(old_r, keep)
+    if !r_aliased && !_contains_id(old_r, keeps)
         release!(old_r)
     end
     return nothing
@@ -183,10 +183,10 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
     if typeof(Ax₀) != typeof(v)
         r = add!!(zerovector(v), Ax₀, 1 / β₀)
-        _release_if_unaliased!(Ax₀, x₀, v, r)
+        _release_if_unaliased!(Ax₀, (x₀, v, r))
     else
         r = scale!!(Ax₀, 1 / β₀)
-        _release_if_unaliased!(Ax₀, x₀, v, r)
+        _release_if_unaliased!(Ax₀, (x₀, v, r))
     end
     βold = norm(r)
     r = add!!(r, v, -α)
@@ -208,7 +208,6 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     end
     V = allocate_basis(iter.basis, v, iter.maxdim)
     push!(V, v)
-    V isa StridedBasis && v !== x₀ && release!(v)
     H = T[α, β]
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"
@@ -281,7 +280,7 @@ function shrink!(state::ArnoldiFactorization, k; verbosity::Int = KrylovDefaults
     end
     r_new = scale!!(r, β)
     state.r = r_new
-    _release_if_unaliased!(r, r_new)
+    _release_if_unaliased!(r, (r_new,))
     if !r_aliased && old_r !== r && old_r !== r_new && !_basis_contains_ref(V, old_r)
         release!(old_r)
     end

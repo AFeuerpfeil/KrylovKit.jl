@@ -136,4 +136,4 @@ end
 
 VectorInterface.norm(v::InnerProductVec) = sqrt(real(inner(v, v)))
 
-release!(v::InnerProductVec) = release!(v.vec)
+@inline release!(v::InnerProductVec) = release!(v.vec)

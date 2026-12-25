@@ -145,11 +145,17 @@ function bieigsolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArnoldi
         end
         howmany′ = max(converged, howmany′)
 
+        # Compute the eigenvalues and eigenvectors of the reduced matrices
         SS = view(S, 1:howmany′, 1:howmany′)
         TT = view(T, 1:howmany′, 1:howmany′)
         valuesS = schur2eigvals(SS)
         vecsS = schur2eigvecs(SS)
 
+        # Instead of computing the eigenvectors of TT separately, we can use the
+        # relation ZᴴMQ * S = T' * ZᴴMQ to compute vecsT directly from vecsS.
+        # In this way, we avoid the potential ordering mismatch, and the resulting
+        # left and right eigenvectors will automatically be biorthogonal.
+        # Note that this requires that ZᴴMQ can be accurately inverted.
         ZᴴMQ = view(Z, :, 1:howmany′)' * M * view(Q, :, 1:howmany′)
         vecsT = inv(adjoint(ZᴴMQ * vecsS))
         valuesT = conj(valuesS)
@@ -160,6 +166,7 @@ function bieigsolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArnoldi
             """
         end
 
+        # Construct the actual eigenvectors and residuals
         VS = view(Q, :, 1:howmany′) * vecsS
         vectorsS = [V * v for v in cols(VS)]
         hᴴVS = map(Base.Fix1(dot, h[1:howmany′]), cols(vecsS))
@@ -188,8 +195,8 @@ function bieigsolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArnoldi
 
         return valuesS, (vectorsS, vectorsT), (infoS, infoT)
     finally
-        _release_if_unaliased!(rV, v₀, w₀)
-        _release_if_unaliased!(rW, v₀, w₀)
+        _release_if_unaliased!(rV, (v₀, w₀))
+        _release_if_unaliased!(rW, (v₀, w₀))
         release_basis!(V)
         release_basis!(W)
     end
@@ -260,6 +267,8 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
                 copyto!(Q, I)
                 copyto!(Z, I)
                 copyto!.((H, K), rayleighquotient(fact))
+                # h .= SimpleBasisVector(L, L)
+                # k .= SimpleBasisVector(L, L)
 
                 # Step 1 - Normalize residuals so that they represent next Arnoldi vectors
                 rV, rW = residual(fact)
@@ -271,8 +280,12 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
                     rV = scale!!(rV, 1 / βv) # vℓ₊₁
                     rW = scale!!(rW, 1 / βw) # wℓ₊₁
                 end
+                # we remember the value of h and k until the first time we actually need to construt them
+                # h .*= βv # or thus: h = βv * SimpleBasisVector(L, L)
+                # k .*= βw # or thus: k = βw * SimpleBasisVector(L, L)
 
                 # Step 2 - 3 - Correct H, K and the residuals using the oblique projection
+                # Compute the projections Wᴴ * residual(V) and Vᴴ * residual(W)
                 V, W = basis(fact)
                 project!!(Wᴴv, W, rV)
                 project!!(Vᴴw, V, rW)
@@ -305,8 +318,16 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
                 h .= conj.(view(Q, L, :)) .* βv # h̃ = Q' * h
                 k .= conj.(view(Z, L, :)) .* βw # k̃ = Z' * k
 
+                # At this point, we have the partial Schur decompositions of the form
+                # A * V * Q = V * Q * S + rV * h'
+                # A' * W * Z = W * Z * T + rW * k'
+                # with W' * rV = 0 and V' * rW = 0
+
                 converged = 0
                 while converged < length(fact)
+                    # As in the Arnoldi case, we will not actually compute the
+                    # eigenvectors yet, but use the "residuals" of the Schur vectors
+                    # to determine how many vectors have converged.
                     xh = βrV * abs(h[converged + 1])
                     xk = βrW * abs(k[converged + 1])
                     if max(xh, xk) <= tol
@@ -326,8 +347,8 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
                 end
                 if L < krylovdim
                     rV_old, rW_old = residual(fact)
-                    _release_if_unaliased!(rV, rV_old, v₀, w₀)
-                    _release_if_unaliased!(rW, rW_old, v₀, w₀)
+                    _release_if_unaliased!(rV, (rV_old, v₀, w₀))
+                    _release_if_unaliased!(rW, (rW_old, v₀, w₀))
                 end
             end
 
@@ -349,11 +370,14 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
             else # shrink
                 numiter == maxiter && break
 
-                keep = div(3 * krylovdim + 2 * converged, 5)
+                # Determine how many to keep
+                keep = div(3 * krylovdim + 2 * converged, 5) # strictly smaller than krylovdim since converged < howmany <= krylovdim, at least equal to converged
 
                 while (!iszero(H[keep + 1, keep]) || !iszero(K[keep + 1, keep]))
+                    # we are in the middle of a 2x2 block; this cannot happen if keep == converged, so we can decrease keep
+                    # however, we have to make sure that we do not end up with keep = 0
                     if keep > 1
-                        keep -= 1
+                        keep -= 1 # conservative choice
                     else
                         keep += 1
                         if krylovdim == 2
@@ -364,49 +388,82 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
                     end
                 end
 
+                # Step 9 to 11 - Shrink Krylov factorization and restore Arnoldi form for both directions
+                # In particular, we need to return to a Rayleigh quotient that is `V' * A * V` instead
+                # of `W' * A * V`, and residuals that satisfy `V' * rV = 0` and `W' * rW = 0` instead of
+                # `W' * rV = 0` and `V' * rW = 0`.
+
+                # Step 10 and 11: update Rayleigh quotients and residuals
+                # Ĥ = Sₖₖ + (V * Qₖ)' * ṽℓ₊₁ * h̃ₖ' (subscript k for `keep`)
+                # and
+                # (V * Qₖ)' * ṽℓ₊₁ = Qₖ' * V' * (vℓ₊₁ - V * M \ (W' * vℓ₊₁))= - Qₖ' * M \ (W' * vℓ₊₁)
+                # so that (and analoguously for K)
+                # Ĥ = Sₖₖ - Qₖ' * M⁻¹Wᴴv * h̃'ₖ
+                # K̂ = Tₖₖ - Zₖ' * M⁻ᴴVᴴw * k̃'ₖ
+
                 VQᴴv = -view(Q, :, 1:keep)' * M⁻¹Wᴴv
                 WZᴴw = -view(Z, :, 1:keep)' * M⁻ᴴVᴴw
 
-                H[1:keep, 1:keep] += VQᴴv * h[1:keep]'
-                K[1:keep, 1:keep] += WZᴴw * k[1:keep]'
+                H[1:keep, 1:keep] += VQᴴv * h[1:keep]' # Ĥ = Sₖₖ + (V * Qₖ)' * ṽℓ₊₁ * h̃ₖ'
+                K[1:keep, 1:keep] += WZᴴw * k[1:keep]' # K̂ = Tₖₖ + (W * Zₖ)' * w̃ℓ₊₁ * k̃ₖ'
 
+                # We similarly correct the residuals
+                # v̂ = ṽℓ₊₁ - (V * Qₖ) * (V * Qₖ)' * ṽℓ₊₁
+                #   = ṽℓ₊₁ + (V * Qₖ) * (V * Qₖ)' * V * M \ (W' * vℓ₊₁)
+                #   = ṽℓ₊₁ + V * Qₖ * Qₖ' * M⁻¹Wᴴv
+                #   = ṽℓ₊₁ - V * Qₖ * VQᴴv
+                # Let's also recylce the Wᴴv and Vᴴw storage, which we don't need anymore
                 QVQᴴv = mul!(Wᴴv, view(Q, :, 1:keep), VQᴴv)
                 ZWZᴴw = mul!(Vᴴw, view(Z, :, 1:keep), WZᴴw)
-                rV = unproject!!(rV, V, QVQᴴv, -1, 1)
-                rW = unproject!!(rW, W, ZWZᴴw, -1, 1)
+                rV = unproject!!(rV, V, QVQᴴv, -1, 1) # v̂ = ṽℓ₊₁ - V * Qₖ * VQᴴv
+                rW = unproject!!(rW, W, ZWZᴴw, -1, 1) # ŵ = w̃ℓ₊₁ - W * Zₖ * WZᴴw
 
+                # normalize the new residuals and absorb norm in h and k
                 βrV = norm(rV)
                 βrW = norm(rW)
-                rV = scale!!(rV, 1 / βrV)
-                rW = scale!!(rW, 1 / βrW)
+                rV = scale!!(rV, 1 / βrV) # v̂ₖ₊₁
+                rW = scale!!(rW, 1 / βrW) # ŵₖ₊₁
                 h .*= βrV
                 k .*= βrW
 
+                # Restore Arnoldi form in the first keep columns before shrinking
                 _restorearnoldiform!(Q, H, h, keep)
                 _restorearnoldiform!(Z, K, k, keep)
+                # Copy H and K back into compact Hessenberg form
                 copy!.(rayleighquotient(fact), (H, K))
+                # Update the basis
                 basistransform!(V, view(Q, :, 1:keep))
                 _replace_slot!(V, keep + 1, rV)
                 basistransform!(W, view(Z, :, 1:keep))
                 _replace_slot!(W, keep + 1, rW)
 
+                # Step 9: update M; we can only do this now because by restoring the Arnoldi form where
+                # the Rayleigh quotients have a Hessenberg form, we have further changed `Q` and `Z` and
+                # thus the actual new Krylov bases `V` and `W`.
                 MQ = view(MMQQ, 1:L, 1:keep)
                 ZMQ = view(ZZMMQQ, 1:keep, 1:keep)
                 MQ = mul!(MQ, M, view(Q, :, 1:keep))
                 ZMQ = mul!(ZMQ, view(Z, :, 1:keep)', MQ)
                 copy!(view(MM, 1:keep, 1:keep), ZMQ)
 
+                # Shrink BiArnoldi factorization
                 fact = shrink!(fact, keep; verbosity = alg.verbosity)
                 numiter += 1
             end
         end
 
+        # At the point where we return, `fact` is not in a valid state, as we have the
+        # Krylov factorization or partial Schur decomposition in the form
+        # A * V * Q = V * Q * S + rV * h'
+        # A' * W * Z = W * Z * T + rW * k'
+        # with W' * rV = 0 and V' * rW = 0, so this is the information we return.
+        # We also return M = W' * V.
         ok = true
         return (S, T), (Q, Z), (V, W), (rV, rW), (h, k), M, converged, numiter, numops
     finally
         if !ok
-            _release_fact!(fact.VH, v₀, w₀)
-            _release_fact!(fact.WK, v₀, w₀)
+            _release_fact!(fact.VH, (v₀, w₀))
+            _release_fact!(fact.WK, (v₀, w₀))
         end
     end
 end

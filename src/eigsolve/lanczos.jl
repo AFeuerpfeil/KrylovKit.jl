@@ -110,9 +110,9 @@ function eigsolve(
                 r = residual(fact)
                 r_scaled = scale!!(r, 1 / β)
                 _replace_slot!(B, keep + 1, r_scaled)
-                _release_if_unaliased!(r, r_scaled, B[keep + 1])
+                r_scaled !== r && !_basis_contains_ref(B, r_scaled) && release!(r_scaled)
 
-                # Shrink Lanczos factorization
+                # Shrink Lanczos factorization (`shrink!` releases `r` if unaliased)
                 fact = shrink!(fact, keep; verbosity = alg.verbosity)
                 numiter += 1
             end

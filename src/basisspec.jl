@@ -42,7 +42,7 @@ Safety contract:
 - For releasing an entire [`Basis`](@ref) container (and any backend scratch/pinned host
   buffers), see [`release_basis!`](@ref).
 """
-release!(x) = nothing
+@inline release!(x) = nothing
 
 """
     release_basis!(b::Basis) -> nothing
@@ -64,4 +64,21 @@ Custom basis types (such as out-of-core or host-staged GPU bases) may overload
 `KrylovKit.release_basis!(b::MyBasis)` to free pinned host memory, mmap handles, or
 device staging rings immediately on solver return.
 """
-release_basis!(b::Basis) = nothing
+@inline release_basis!(b::Basis) = nothing
+
+"""
+    copies_on_push(::Type{<:Basis}) -> Bool
+
+Trait indicating whether pushing or assigning a vector into a [`Basis`](@ref) of this type
+**copies** the vector's numerical contents into basis-owned storage rather than storing an
+alias to the caller's object.
+
+Defaults to `false` (conservative: KrylovKit assumes the basis may alias pushed vectors and
+will not eagerly `release!` them while the basis might still reference them).
+
+Copy-in bases such as [`StridedBasis`](@ref) overload `KrylovKit.copies_on_push(::Type{<:MyBasis}) = true`.
+Custom out-of-core or host-staged bases (e.g. `HostStagedBasis`, `MmapBasis`) may opt in so
+KrylovKit can eagerly release dead temporary vectors immediately after `push!` / `pushscaled!!`
+and safely call `release_basis!` without risking use-after-release on returned vectors.
+"""
+@inline copies_on_push(::Type{<:Basis}) = false

@@ -232,14 +232,24 @@ function svdsolve(
                 # Update basis by applying P and Q using Householder reflections
                 U = basis(fact, Val(:U))
                 basistransform!(U, view(P, :, 1:keep))
+                # for j = 1:m
+                #     h, ν = householder(P, j:m, j)
+                #     lmul!(h, view(P, :, j+1:krylovdim))
+                #     rmul!(U, h')
+                # end
                 V = basis(fact, Val(:V))
                 basistransform!(V, view(Q', :, 1:keep))
+                # for j = 1:m
+                #     h, ν = householder(Q, j, j:m)
+                #     rmul!(view(Q, j+1:krylovdim, :), h)
+                #     rmul!(V, h)
+                # end
 
-                # Shrink GKL factorization (no longer strictly GKL)
+                # Shrink GKL factorization (no longer strictly GKL; `shrink!` releases `r`)
                 r = residual(fact)
                 r_scaled = scale!!(r, 1 / normres(fact))
                 _replace_slot!(U, keep + 1, r_scaled)
-                _release_if_unaliased!(r, r_scaled, U[keep + 1])
+                r_scaled !== r && !_basis_contains_ref(U, r_scaled) && release!(r_scaled)
                 H = fill!(view(HH, 1:(keep + 1), 1:keep), zero(eltype(HH)))
                 @inbounds for j in 1:keep
                     H[j, j] = S[j]

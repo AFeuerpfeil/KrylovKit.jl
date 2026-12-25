@@ -1083,6 +1083,12 @@ Julia GC), `KrylovKit` defines two public, unexported hooks (matching `Basis`,
   - `release_basis!(b::StridedBasis)`: calls `release!` on `b.data` and lazy scratch
     buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`), clears all references (`hUbuf` included) and
     `colvecs`, and resets `b.k = 0`. Never releases `b.proto` or `b.weights`.
+- **`KrylovKit.copies_on_push(::Type{<:Basis}) -> Bool`**: defaults to `false`
+  (conservative: KrylovKit assumes the basis may alias pushed vectors and will not eagerly
+  release them while the basis might still hold a reference). Copy-in bases such as
+  `StridedBasis` overload `KrylovKit.copies_on_push(::Type{<:MyBasis}) = true` so dead
+  temporaries can be released immediately after `push!` / `pushscaled!!`. Custom
+  out-of-core or host-staged bases (e.g. `HostStagedBasis`, `MmapBasis`) should opt in.
 - **Single-column Givens scratch on device `StridedBasis`**: `rmul!(b::StridedBasis, G::Givens)`
   reuses the length-`n` `wbuf` scratch vector instead of allocating the full `(n, maxdim)`
   `buf` matrix during `GMRES` restarts.

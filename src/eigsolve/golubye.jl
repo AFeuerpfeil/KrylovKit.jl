@@ -70,7 +70,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
                     end
                     K += 1
                     HHA[K, K] = checkhermitian(inner(v, av))
-                    _release_if_unaliased!(av, v, bv, x₀)
+                    _release_if_unaliased!(av, (v, bv, x₀))
                     push!(V, v)
                     push!(BV, bv)
                 end
@@ -86,7 +86,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
                     end
                     K += 1
                     HHA[K, K] = checkhermitian(inner(v, av))
-                    _release_if_unaliased!(av, v, bv, x₀)
+                    _release_if_unaliased!(av, (v, bv, x₀))
                     push!(V, v)
                     push!(BV, bv)
                 end
@@ -211,11 +211,10 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
             ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
     finally
         # Keep only returned `vectors`/`residuals` and caller `x₀`.
-        # `V` and `BV` may alias `vectors`/`residuals` when returning from the `break` path,
-        # so release `V` only via `release_basis!(V)` if none of its entries alias returned data
-        # (for `OrthonormalBasis` check per-entry; for other bases `release_basis!` is always safe
-        # because returned `vectors`/`residuals` come from `unproject!!(zerovector(...), ...)` and
-        # `add!!(av, bv, -ρ)`).
+        # For `OrthonormalBasis`, check per-entry aliasing. For copy-in bases
+        # (`copies_on_push(typeof(V)) == true`, e.g. `StridedBasis`), `release_basis!(V)` is
+        # always safe. For unknown custom bases (conservatively assumed to alias), skip
+        # `release_basis!(V)` to avoid risking use-after-release on caller/returned vectors.
         if V isa OrthonormalBasis
             for vi in V.basis
                 if vi !== x₀ && !_vec_contains_ref(vectors, vi) && !_vec_contains_ref(residuals, vi)
@@ -223,7 +222,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
                 end
             end
             empty!(V.basis)
-        else
+        elseif copies_on_push(typeof(V))
             release_basis!(V)
         end
         for bvi in BV

@@ -11,8 +11,8 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     r = scale(b, one(T))
     r = iszero(α₀) ? r : add!!(r, x₀, -α₀)
     r_new = add!!(r, y₀, -α₁)
-    _release_if_unaliased!(r, r_new, b, x₀)
-    _release_if_unaliased!(y₀, r_new, b, x₀)
+    _release_if_unaliased!(r, (r_new, b, x₀))
+    _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
     x = scale!!(zerovector(r), x₀, 1)
     β = norm(r)
@@ -49,8 +49,10 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     y[1] = β
     y[2] = zero(T)
 
-    # Track whether `fact` owns resources that must be released on exit; `x` and returned `r`
-    # are owned by the caller and never released.
+    # Track whether `fact` was already released on a normal exit; on exception `finally`
+    # releases `fact` while preserving caller-owned `x₀` and `b`.
+    ok = false
+    converged = 0
     try
         while true # restart loop
             numiter += 1
@@ -105,7 +107,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             # Update x
             V = basis(fact)
             x_new = unproject!!(x, V, view(y, 1:k), 1, 1)
-            _release_if_unaliased!(x, x_new, x₀, b, r)
+            _release_if_unaliased!(x, (x_new, x₀, b, r))
             x = x_new
 
             kept = 0 # length of the factorization kept by a deflated restart
@@ -139,8 +141,8 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                 end
                 Ax = apply(operator, x, α₀, α₁)
                 r_new = add!!(r_tmp, Ax, -1)
-                _release_if_unaliased!(Ax, r_new, x, b, x₀)
-                _release_if_unaliased!(r_tmp, r_new, x, b, x₀)
+                _release_if_unaliased!(Ax, (r_new, x, b, x₀))
+                _release_if_unaliased!(r_tmp, (r_new, x, b, x₀))
                 r = r_new
                 numops += 1
                 β = norm(r)
@@ -150,7 +152,8 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                         * norm of residual = $(normres2string(β))
                         * number of operations = $numops"""
                     end
-                    return (x, ConvergenceInfo(1, r, β, numiter, numops))
+                    converged = 1
+                    break
                 end
             end
             if numiter >= maxiter
@@ -159,7 +162,8 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                     * norm of residual = $(normres2string(β))
                     * number of operations = $numops"""
                 end
-                return (x, ConvergenceInfo(0, r, β, numiter, numops))
+                converged = 0
+                break
             end
             if alg.verbosity >= EACHITERATION_LEVEL
                 @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
@@ -174,10 +178,31 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                 y[2] = zero(T)
             end
         end
+        ok = true
     finally
-        _release_fact!(fact, x, r, x₀, b)
+        if !ok
+            V = fact.V
+            old_r = fact.r
+            r_aliased = _basis_contains_ref(V, old_r)
+            release_basis!(V)
+            if !r_aliased && old_r !== x₀ && old_r !== b
+                release!(old_r)
+            end
+        end
     end
-    error("unreachable")
+    _release_gmres_fact!(fact, x, r, x₀, b)
+    return (x, ConvergenceInfo(converged, r, β, numiter, numops))
+end
+
+@inline function _release_gmres_fact!(fact, x, r, x₀, b)
+    V = fact.V
+    old_r = fact.r
+    r_aliased = _basis_contains_ref(V, old_r)
+    release_basis!(V)
+    if !r_aliased && old_r !== x && old_r !== r && old_r !== x₀ && old_r !== b
+        release!(old_r)
+    end
+    return nothing
 end
 
 # Copy column k of α₀ + α₁ * H into R and apply the previous Givens rotations

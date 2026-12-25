@@ -384,80 +384,80 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
     ok = false
     try
         while true
-        β = normres(fact)
-        K = length(fact)
+            β = normres(fact)
+            K = length(fact)
 
-        if β <= tol && K < howmany
-            if alg.verbosity >= WARN_LEVEL
-                _warn_invariant_subspace(K, tol, howmany)
+            if β <= tol && K < howmany
+                if alg.verbosity >= WARN_LEVEL
+                    _warn_invariant_subspace(K, tol, howmany)
+                end
             end
-        end
-        if K == krylovdim || β <= tol || (alg.eager && K >= howmany) # process
-            H = view(HH, 1:K, 1:K)
-            U = view(UU, 1:K, 1:K)
-            f = view(ff, 1:K)
-            copyto!(U, I)
-            copyto!(H, rayleighquotient(fact))
+            if K == krylovdim || β <= tol || (alg.eager && K >= howmany) # process
+                H = view(HH, 1:K, 1:K)
+                U = view(UU, 1:K, 1:K)
+                f = view(ff, 1:K)
+                copyto!(U, I)
+                copyto!(H, rayleighquotient(fact))
 
-            # compute dense schur factorization
-            T, U, values = hschur!(H, U)
-            by, rev = eigsort(which)
-            p = sortperm(values; by = by, rev = rev)
-            T, U = permuteschur!(T, U, p)
-            f .= conj.(view(U, K, :)) .* β
-            converged = 0
-            while converged < length(fact) && abs(f[converged + 1]) <= tol
-                converged += 1
-            end
-            if 0 < converged < length(fact) && !iszero(T[converged + 1, converged])
-                converged -= 1
-            end
+                # compute dense schur factorization
+                T, U, values = hschur!(H, U)
+                by, rev = eigsort(which)
+                p = sortperm(values; by = by, rev = rev)
+                T, U = permuteschur!(T, U, p)
+                f .= conj.(view(U, K, :)) .* β
+                converged = 0
+                while converged < length(fact) && abs(f[converged + 1]) <= tol
+                    converged += 1
+                end
+                if 0 < converged < length(fact) && !iszero(T[converged + 1, converged])
+                    converged -= 1
+                end
 
-            if converged >= howmany || β <= tol
-                break
-            elseif alg.verbosity >= EACHITERATION_LEVEL
-                @info "Arnoldi schursolve in iteration $numiter, step = $K: $converged values converged, normres = $(normres2string(abs.(f[1:howmany])))"
-            end
-        end
-
-        if K < krylovdim # expand
-            fact = expand!(iter, fact; verbosity = alg.verbosity)
-            numops += 1
-        else # shrink
-            numiter == maxiter && break
-
-            # Determine how many to keep
-            keep = div(3 * krylovdim + 2 * converged, 5) # strictly smaller than krylovdim since converged < howmany <= krylovdim, at least equal to converged
-            if !iszero(H[keep + 1, keep])
-                # we are in the middle of a 2x2 block; this cannot happen if keep == converged, so we can decrease keep
-                # however, we have to make sure that we do not end up with keep = 0
-                if keep > 1
-                    keep -= 1 # conservative choice
-                else
-                    keep += 1
-                    if krylovdim == 2
-                        alg.verbosity >= WARN_LEVEL &&
-                            @warn "Arnoldi iteration got stuck in a 2x2 block, consider increasing the Krylov dimension"
-                        break
-                    end
+                if converged >= howmany || β <= tol
+                    break
+                elseif alg.verbosity >= EACHITERATION_LEVEL
+                    @info "Arnoldi schursolve in iteration $numiter, step = $K: $converged values converged, normres = $(normres2string(abs.(f[1:howmany])))"
                 end
             end
 
-            # Restore Arnoldi form in the first keep columns before shrinking
-            _restorearnoldiform!(U, H, f, keep)
-            # Copy H back into compact Hessenberg form
-            copy!(rayleighquotient(fact), H)
-            # Update the basis
-            B = basis(fact)
-            basistransform!(B, view(U, :, 1:keep))
-            r = residual(fact)
-            r_scaled = scale!!(r, 1 / β)
-            _replace_slot!(B, keep + 1, r_scaled)
-            _release_if_unaliased!(r, r_scaled, B[keep + 1])
-            # Everything is set up to shrink Arnoldi factorization
-            fact = shrink!(fact, keep; verbosity = alg.verbosity)
-            numiter += 1
-        end
+            if K < krylovdim # expand
+                fact = expand!(iter, fact; verbosity = alg.verbosity)
+                numops += 1
+            else # shrink
+                numiter == maxiter && break
+
+                # Determine how many to keep
+                keep = div(3 * krylovdim + 2 * converged, 5) # strictly smaller than krylovdim since converged < howmany <= krylovdim, at least equal to converged
+                if !iszero(H[keep + 1, keep])
+                    # we are in the middle of a 2x2 block; this cannot happen if keep == converged, so we can decrease keep
+                    # however, we have to make sure that we do not end up with keep = 0
+                    if keep > 1
+                        keep -= 1 # conservative choice
+                    else
+                        keep += 1
+                        if krylovdim == 2
+                            alg.verbosity >= WARN_LEVEL &&
+                                @warn "Arnoldi iteration got stuck in a 2x2 block, consider increasing the Krylov dimension"
+                            break
+                        end
+                    end
+                end
+
+                # Restore Arnoldi form in the first keep columns before shrinking
+                _restorearnoldiform!(U, H, f, keep)
+                # Copy H back into compact Hessenberg form
+                copy!(rayleighquotient(fact), H)
+                # Update the basis
+                B = basis(fact)
+                basistransform!(B, view(U, :, 1:keep))
+                r = residual(fact)
+                r_scaled = scale!!(r, 1 / β)
+                _replace_slot!(B, keep + 1, r_scaled)
+                r_scaled !== r && !_basis_contains_ref(B, r_scaled) && release!(r_scaled)
+                # Everything is set up to shrink Arnoldi factorization (`shrink!` releases `r`)
+                fact = shrink!(fact, keep; verbosity = alg.verbosity)
+                numiter += 1
+            end
         end
         ok = true
     finally

@@ -145,7 +145,7 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     w[1] = w₀
     # reuse the result of apply computed earlier:
     w[2] = scale!!(zerovector(w₀), Au₀, one(T))
-    _release_if_unaliased!(Au₀, w[2], w₀, u...)
+    _release_if_unaliased!(Au₀, (w[2], w₀, u...))
     for j in 1:p
         if j > 1
             w[j + 1] = apply(A, w[j])
@@ -324,7 +324,7 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
             end
         end
     finally
-        _release_fact!(fact, w₀, u...)
+        _release_fact!(fact, (w₀, u...))
         for j in 2:(p + 1)
             wj = w[j]
             if wj !== w₀ && !_contains_id(wj, u)

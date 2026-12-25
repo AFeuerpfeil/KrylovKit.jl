@@ -99,9 +99,9 @@ function eigsolve(
                 basistransform!(R_new, view_H)
                 fact.R.vec[1:bs_R] = R_new[1:bs_R]
 
-                while length(fact) > keep
-                    release!(pop!(fact.V))
-                    fact.k -= 1
+                if length(fact) > keep
+                    truncate!(fact.V, keep)
+                    fact.k = keep
                 end
                 numiter += 1
             end
@@ -140,9 +140,11 @@ function eigsolve(
         return values, vectors,
             ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
     finally
-        release_basis!(fact.V)
-        for ri in fact.R.vec
-            release!(ri)
+        V = fact.V
+        for i in 1:(fact.R_size)
+            ri = fact.R.vec[i]
+            _basis_contains_ref(V, ri) || release!(ri)
         end
+        release_basis!(V)
     end
 end

@@ -212,12 +212,26 @@ end
     return view(data, :, j)
 end
 
+"""
+    _release_colview!(cv) -> nothing
+
+Internal hook called on cached column views in `StridedBasis.colvecs` before releasing
+`b.data` (and on any throwaway intermediate column view returned by `_column_view` when
+`wrapflat` produces a distinct wrapper object, e.g. `N >= 2` `CuArray` reshape).
+Defaults to a no-op; extended in `ext/KrylovKitCUDAExt.jl` (and downstream extensions
+such as `TensorKitKrylovKitExt` for wrapped `CuTensorMap` views).
+"""
+@inline _release_colview!(cv) = nothing
+
 function _build_colvecs(data::M, proto::P, maxdim::Int) where {S <: Number, M <: AbstractMatrix{S}, P}
     n = size(data, 1)
     T = typeof(proto)
     colvecs = Vector{T}(undef, maxdim)
     @inbounds for j in 1:maxdim
-        colvecs[j] = wrapflat(proto, _column_view(data, j, n))
+        col = _column_view(data, j, n)
+        cv = wrapflat(proto, col)
+        col !== cv && _release_colview!(col)
+        colvecs[j] = cv
     end
     return colvecs
 end
@@ -267,7 +281,8 @@ Fields:
 - `colvecs::Vector{T}`: pre-cached wrapped column views (`length == maxdim`); zero per-`getindex` allocation.
 - `weights::W`: `nothing` (Euclidean) or dense length-`n` real metric weights on the **same device** as `data`.
 - `hbuf::H`: preallocated **host** length-`maxdim` buffer for CPU-facing coefficients.
-- `wbuf::Union{Nothing, B}`: lazy device-homogeneous length-`n` scratch for weighted `project!!`.
+- `wbuf::Union{Nothing, B}`: lazy device-homogeneous length-`n` scratch for weighted `project!!`
+  and device single-column Givens `rmul!(::StridedBasis, ::Givens)`.
 - `buf::Union{Nothing, M}`: lazy device-homogeneous `(n, maxdim)` scratch for `basistransform!`.
 - `dhbuf::Union{Nothing, B}`: lazy device-side length-`maxdim` staging buffer (CPU ↔ device), or `nothing` on CPU.
 - `dUbuf::Union{Nothing, M}`: lazy device-side `(maxdim, maxdim)` staging buffer for `U` in `basistransform!`, or `nothing` on CPU.
@@ -1039,13 +1054,20 @@ function LinearAlgebra.rmul!(b::StridedBasis, G::Givens)
     return b
 end
 
-function release_basis!(b::StridedBasis)
+@inline copies_on_push(::Type{<:StridedBasis}) = true
+
+@inline function _release_basis_storage!(::StridedBasis, data::AbstractMatrix)
+    release!(data)
+    return nothing
+end
+
+@inline function release_basis!(b::StridedBasis)
     # Release only solver-owned backing/scratch buffers, never `b.proto` or `b.weights`.
     b.wbuf !== nothing && release!(b.wbuf)
     b.buf !== nothing && release!(b.buf)
     b.dhbuf !== nothing && release!(b.dhbuf)
     b.dUbuf !== nothing && release!(b.dUbuf)
-    release!(b.data)
+    _release_basis_storage!(b, b.data)
     b.wbuf = nothing
     b.buf = nothing
     b.dhbuf = nothing

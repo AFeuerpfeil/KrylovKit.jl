@@ -8,8 +8,8 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
     r = scale(b, one(T))
     r = iszero(α₀) ? r : add!!(r, x₀, -α₀)
     r_new = add!!(r, y₀, -α₁)
-    _release_if_unaliased!(r, r_new, b, x₀)
-    _release_if_unaliased!(y₀, r_new, b, x₀)
+    _release_if_unaliased!(r, (r_new, b, x₀))
+    _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
     x = scale!!(zerovector(r), x₀, 1)
     normr = norm(r)
@@ -79,7 +79,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             s_tmp = scale!!(zerovector(b), b, 1)
             Axh = apply(operator, xhalf, α₀, α₁)
             s_tmp = add!!(s_tmp, Axh, -1)
-            _release_if_unaliased!(Axh, s_tmp, xhalf, b, x₀)
+            _release_if_unaliased!(Axh, (s_tmp, xhalf, b, x₀))
             numops += 1
 
             normr_act = norm(s_tmp)
@@ -116,7 +116,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             r = scale!!(r, b, 1)
             Ax = apply(operator, x, α₀, α₁)
             r = add!!(r, Ax, -1)
-            _release_if_unaliased!(Ax, r, x, b, x₀)
+            _release_if_unaliased!(Ax, (r, x, b, x₀))
             numops += 1
 
             normr_act = norm(r)
@@ -145,7 +145,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             p = add!!(p, r, 1, β)
 
             v_new = apply(operator, p, α₀, α₁)
-            _release_if_unaliased!(v, v_new, x, r, b, x₀, p, s, xhalf, r_shadow)
+            _release_if_unaliased!(v, (v_new, x, r, b, x₀, p, s, xhalf, r_shadow))
             v = v_new
             numops += 1
 
@@ -166,7 +166,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
                 s_tmp = scale!!(zerovector(b), b, 1)
                 Axh = apply(operator, xhalf, α₀, α₁)
                 s_tmp = add!!(s_tmp, Axh, -1)
-                _release_if_unaliased!(Axh, s_tmp, xhalf, b, x₀)
+                _release_if_unaliased!(Axh, (s_tmp, xhalf, b, x₀))
                 numops += 1
 
                 normr_act = norm(s_tmp)
@@ -189,7 +189,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
 
             ## GMRES part of the algorithm.
             t_new = apply(operator, s, α₀, α₁)
-            _release_if_unaliased!(t, t_new, x, r, b, x₀, p, s, xhalf, r_shadow, v)
+            _release_if_unaliased!(t, (t_new, x, r, b, x₀, p, s, xhalf, r_shadow, v))
             t = t_new
             numops += 1
 
@@ -208,7 +208,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
                 r = scale!!(r, b, 1)
                 Ax = apply(operator, x, α₀, α₁)
                 r = add!!(r, Ax, -1)
-                _release_if_unaliased!(Ax, r, x, b, x₀)
+                _release_if_unaliased!(Ax, (r, x, b, x₀))
                 numops += 1
 
                 normr_act = norm(r)
@@ -238,14 +238,14 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             end
         end
     finally
-        _release_if_unaliased!(r_shadow, ret_x, ret_r, b, x₀)
-        p !== nothing && _release_if_unaliased!(p, ret_x, ret_r, b, x₀)
-        v !== nothing && _release_if_unaliased!(v, ret_x, ret_r, b, x₀)
-        s !== nothing && _release_if_unaliased!(s, ret_x, ret_r, b, x₀)
-        xhalf !== nothing && _release_if_unaliased!(xhalf, ret_x, ret_r, b, x₀)
-        t !== nothing && _release_if_unaliased!(t, ret_x, ret_r, b, x₀)
-        _release_if_unaliased!(x, ret_x, ret_r, b, x₀)
-        _release_if_unaliased!(r, ret_x, ret_r, b, x₀)
+        _release_if_unaliased!(r_shadow, (ret_x, ret_r, b, x₀))
+        p !== nothing && _release_if_unaliased!(p, (ret_x, ret_r, b, x₀))
+        v !== nothing && _release_if_unaliased!(v, (ret_x, ret_r, b, x₀))
+        s !== nothing && _release_if_unaliased!(s, (ret_x, ret_r, b, x₀))
+        xhalf !== nothing && _release_if_unaliased!(xhalf, (ret_x, ret_r, b, x₀))
+        t !== nothing && _release_if_unaliased!(t, (ret_x, ret_r, b, x₀))
+        _release_if_unaliased!(x, (ret_x, ret_r, b, x₀))
+        _release_if_unaliased!(r, (ret_x, ret_r, b, x₀))
     end
     error("unreachable")
 end

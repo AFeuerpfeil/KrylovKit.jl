@@ -5,7 +5,8 @@
 
 using KrylovKit:
     Basis, StridedBasis, StridedBasisSpec, OrthonormalBasis, OrthonormalBasisSpec,
-    allocate_basis, release!, release_basis!, truncate!, _dropfirst!, _is_device_matrix
+    allocate_basis, release!, release_basis!, copies_on_push, truncate!, _dropfirst!,
+    _is_device_matrix
 
 mutable struct CountingVec{T <: Number}
     id::Int
@@ -123,9 +124,167 @@ function _assert_safety(inputs, outputs)
         @test !v.released
         @test v.release_count == 0
     end
+    for v in values(_CV_REGISTRY)
+        @test v.release_count <= 1
+    end
     total_released = count(v -> v.released, values(_CV_REGISTRY))
     return total_released
 end
+
+# Out-of-place VectorInterface vector (`scale!!`/`add!!`/`zerovector!!` always allocate new objects)
+mutable struct CountingOutOfPlaceVec{T <: Number}
+    id::Int
+    data::Vector{T}
+    released::Bool
+    release_count::Int
+end
+const _CSV_REGISTRY = Dict{Int, CountingOutOfPlaceVec}()
+function _csv_new(data::Vector{T}) where {T <: Number}
+    id = (_CV_NEXT_ID[] += 1)
+    v = CountingOutOfPlaceVec{T}(id, data, false, 0)
+    _CV_TRACKING[] && (_CSV_REGISTRY[id] = v)
+    return v
+end
+_csv_check(v::CountingOutOfPlaceVec) = v.released ? error("Use-after-release on CountingOutOfPlaceVec(id=$(v.id))") : v.data
+function KrylovKit.release!(v::CountingOutOfPlaceVec)
+    v.release_count += 1
+    if !v.released
+        v.released = true
+        fill!(v.data, eltype(v.data)(NaN))
+    end
+    return nothing
+end
+VectorInterface.scalartype(::Type{CountingOutOfPlaceVec{T}}) where {T} = T
+VectorInterface.zerovector(v::CountingOutOfPlaceVec, ::Type{S}) where {S <: Number} = _csv_new(zeros(S, length(_csv_check(v))))
+VectorInterface.zerovector!!(v::CountingOutOfPlaceVec) = _csv_new(zeros(eltype(v.data), length(_csv_check(v))))
+VectorInterface.scale(v::CountingOutOfPlaceVec, α::Number) = _csv_new(scale(_csv_check(v), α))
+VectorInterface.scale!!(v::CountingOutOfPlaceVec, α::Number) = _csv_new(scale(_csv_check(v), α))
+VectorInterface.scale!!(w::CountingOutOfPlaceVec, v::CountingOutOfPlaceVec, α::Number) = (_csv_check(w); _csv_new(scale(_csv_check(v), α)))
+VectorInterface.add(v::CountingOutOfPlaceVec, w::CountingOutOfPlaceVec, α::Number, β::Number) = _csv_new(add(_csv_check(v), _csv_check(w), α, β))
+VectorInterface.add!!(v::CountingOutOfPlaceVec, w::CountingOutOfPlaceVec, α::Number, β::Number) = _csv_new(add(_csv_check(v), _csv_check(w), α, β))
+VectorInterface.inner(v::CountingOutOfPlaceVec, w::CountingOutOfPlaceVec) = inner(_csv_check(v), _csv_check(w))
+VectorInterface.norm(v::CountingOutOfPlaceVec) = norm(_csv_check(v))
+
+# Flat-storage CountingVec for StridedBasis (checks !released in flatstorage!)
+mutable struct FlatCountingVec{T <: Number}
+    id::Int
+    data::Vector{T}
+    released::Bool
+    release_count::Int
+end
+const _FCV_REGISTRY = Dict{Int, FlatCountingVec}()
+function _fcv_new(data::Vector{T}) where {T <: Number}
+    id = (_CV_NEXT_ID[] += 1)
+    v = FlatCountingVec{T}(id, data, false, 0)
+    _CV_TRACKING[] && (_FCV_REGISTRY[id] = v)
+    return v
+end
+_fcv_check(v::FlatCountingVec) = v.released ? error("Use-after-release on FlatCountingVec(id=$(v.id))") : v.data
+function KrylovKit.release!(v::FlatCountingVec)
+    v.release_count += 1
+    if !v.released
+        v.released = true
+        fill!(v.data, eltype(v.data)(NaN))
+    end
+    return nothing
+end
+KrylovKit.flatstorage(v::FlatCountingVec) = _fcv_check(v)
+KrylovKit.wrapflat(::FlatCountingVec{T}, col::AbstractVector{T}) where {T} = _fcv_new(Vector{T}(col))
+VectorInterface.scalartype(::Type{FlatCountingVec{T}}) where {T} = T
+VectorInterface.zerovector(v::FlatCountingVec, ::Type{S}) where {S <: Number} = _fcv_new(zeros(S, length(_fcv_check(v))))
+VectorInterface.scale(v::FlatCountingVec, α::Number) = _fcv_new(scale(_fcv_check(v), α))
+VectorInterface.scale!(v::FlatCountingVec, α::Number) = (scale!(_fcv_check(v), α); v)
+VectorInterface.scale!(w::FlatCountingVec, v::FlatCountingVec, α::Number) = (scale!(_fcv_check(w), _fcv_check(v), α); w)
+VectorInterface.scale!!(v::FlatCountingVec, α::Number) = VectorInterface.scale!(v, α)
+VectorInterface.scale!!(w::FlatCountingVec, v::FlatCountingVec, α::Number) = VectorInterface.scale!(w, v, α)
+VectorInterface.add(v::FlatCountingVec, w::FlatCountingVec, α::Number, β::Number) = _fcv_new(add(_fcv_check(v), _fcv_check(w), α, β))
+VectorInterface.add!(v::FlatCountingVec, w::FlatCountingVec, α::Number, β::Number) = (add!(_fcv_check(v), _fcv_check(w), α, β); v)
+VectorInterface.add!!(v::FlatCountingVec, w::FlatCountingVec, α::Number, β::Number) = VectorInterface.add!(v, w, α, β)
+VectorInterface.inner(v::FlatCountingVec, w::FlatCountingVec) = inner(_fcv_check(v), _fcv_check(w))
+VectorInterface.norm(v::FlatCountingVec) = norm(_fcv_check(v))
+
+# Copy-in custom basis opting into `KrylovKit.copies_on_push`
+mutable struct CopyInBasis{T} <: Basis{T}
+    slots::Vector{T}
+end
+struct CopyInBasisSpec <: AbstractBasisSpec end
+KrylovKit.allocate_basis(::CopyInBasisSpec, ::T, ::Int) where {T} = CopyInBasis{T}(T[])
+KrylovKit.copies_on_push(::Type{<:CopyInBasis}) = true
+_cib_dup(v::CountingVec) = _cv_new(copy(_cv_check(v)))
+_cib_dup(v::InnerProductVec) = InnerProductVec(_cib_dup(v.vec), v.dotf)
+Base.length(b::CopyInBasis) = length(b.slots)
+Base.getindex(b::CopyInBasis, i::Integer) = _cib_dup(b.slots[i])
+Base.setindex!(b::CopyInBasis, v, i::Integer) = (b.slots[i] = _cib_dup(v); b)
+Base.push!(b::CopyInBasis, v) = (push!(b.slots, _cib_dup(v)); b)
+Base.pop!(b::CopyInBasis) = pop!(b.slots)
+Base.popfirst!(b::CopyInBasis) = popfirst!(b.slots)
+Base.empty!(b::CopyInBasis) = (empty!(b.slots); b)
+Base.resize!(b::CopyInBasis, k::Int) = (resize!(b.slots, k); b)
+KrylovKit.release_basis!(b::CopyInBasis) = (foreach(release!, b.slots); empty!(b.slots); nothing)
+
+# Poisoned StridedBasis backing matrix to verify returned vectors/residuals never alias b.data
+struct PoisonMat{T} <: AbstractMatrix{T}
+    data::Matrix{T}
+end
+Base.size(M::PoisonMat) = size(M.data)
+Base.getindex(M::PoisonMat, I...) = getindex(M.data, I...)
+Base.setindex!(M::PoisonMat, v, I...) = setindex!(M.data, v, I...)
+Base.similar(M::PoisonMat, ::Type{S}, dims::Dims) where {S} =
+    length(dims) == 2 ? PoisonMat{S}(Matrix{S}(undef, dims)) : Vector{S}(undef, dims)
+
+struct PoisonVec{T} <: AbstractVector{T}
+    data::AbstractVector{T}
+end
+Base.size(v::PoisonVec) = size(v.data)
+Base.getindex(v::PoisonVec, i::Int) = v.data[i]
+Base.setindex!(v::PoisonVec, x, i::Int) = (v.data[i] = x; v)
+Base.similar(v::PoisonVec, ::Type{S}, dims::Dims) where {S} =
+    length(dims) == 1 ? PoisonVec{S}(Vector{S}(undef, dims)) : PoisonMat{S}(Matrix{S}(undef, dims))
+VectorInterface.zerovector(v::PoisonVec, ::Type{S}) where {S <: Number} = PoisonVec{S}(zeros(S, length(v.data)))
+VectorInterface.scale(v::PoisonVec, α::Number) = PoisonVec(scale(v.data, α))
+VectorInterface.scale!(v::PoisonVec, α::Number) = (scale!(v.data, α); v)
+VectorInterface.scale!(w::PoisonVec, v::PoisonVec, α::Number) = (scale!(w.data, v.data, α); w)
+VectorInterface.scale!!(v::PoisonVec, α::Number) = (scale!(v.data, α); v)
+VectorInterface.scale!!(w::PoisonVec, v::PoisonVec, α::Number) = (scale!(w.data, v.data, α); w)
+VectorInterface.add(v::PoisonVec, w::PoisonVec, α::Number, β::Number) = PoisonVec(add(v.data, w.data, α, β))
+VectorInterface.add!(v::PoisonVec, w::PoisonVec, α::Number, β::Number) = (add!(v.data, w.data, α, β); v)
+VectorInterface.add!!(v::PoisonVec, w::PoisonVec, α::Number, β::Number) = (add!(v.data, w.data, α, β); v)
+VectorInterface.inner(v::PoisonVec, w::PoisonVec) = inner(v.data, w.data)
+VectorInterface.norm(v::PoisonVec) = norm(v.data)
+KrylovKit.flatstorage(v::PoisonVec) = v.data
+KrylovKit.flatalloc(v::PoisonVec{S}, maxdim::Int) where {S} = PoisonMat{S}(Matrix{S}(undef, length(v), maxdim))
+KrylovKit.wrapflat(::PoisonVec{S}, col::AbstractVector{S}) where {S} = PoisonVec{S}(col)
+const _PMAT_POISONED = Ref(0)
+KrylovKit.release!(M::PoisonMat{T}) where {T} = (_PMAT_POISONED[] += 1; fill!(M.data, T(NaN)); nothing)
+
+_check_no_nan(v::PoisonVec) = any(x -> isnan(x) || isinf(x), v.data) && error("NaN/Inf in returned PoisonVec!")
+_check_no_nan(vs::AbstractVector) = foreach(_check_no_nan, vs)
+_check_no_nan(vs::Tuple) = foreach(_check_no_nan, vs)
+_check_no_nan(::Any) = nothing
+
+function _assert_reg_safety(reg, inputs, outputs)
+    for x in inputs
+        @test !x.released
+        @test x.release_count == 0
+    end
+    out_ids = Set{Int}()
+    _collect_generic_ids!(out_ids, outputs)
+    for id in out_ids
+        v = reg[id]
+        @test !v.released
+        @test v.release_count == 0
+    end
+    for v in values(reg)
+        @test v.release_count <= 1
+    end
+    return count(v -> v.released, values(reg))
+end
+_collect_generic_ids!(ids, v::Union{CountingVec, CountingOutOfPlaceVec, FlatCountingVec}) = push!(ids, v.id)
+_collect_generic_ids!(ids, v::InnerProductVec) = _collect_generic_ids!(ids, v.vec)
+_collect_generic_ids!(ids, v::Block) = foreach(x -> _collect_generic_ids!(ids, x), v.vec)
+_collect_generic_ids!(ids, vs::AbstractVector) = foreach(x -> _collect_generic_ids!(ids, x), vs)
+_collect_generic_ids!(ids, vs::Tuple) = foreach(x -> _collect_generic_ids!(ids, x), vs)
+_collect_generic_ids!(ids, ::Any) = nothing
 
 # Synthetic device-backed StridedBasis wrapper to verify rmul!(Givens) uses wbuf, not buf
 struct FakeDeviceVec{T} <: AbstractVector{T}
@@ -346,7 +505,7 @@ end
     @test b.k == 0 && isempty(b.colvecs)
 end
 
-@testset "StridedBasis solvers bit-identical & unaliased after release_basis!" begin
+@testset "StridedBasis solvers match OrthonormalBasis reference & stay valid after release_basis!" begin
     m = 20
     A_sym = [i == j ? Float64(2 * m + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:m, j in 1:m]
     B_spd = [i == j ? Float64(m + 2 + (i % 3)) : 1.0 / Float64((i - j)^2 + 4) for i in 1:m, j in 1:m]
@@ -394,4 +553,228 @@ end
     xe, ie = exponentiate(A_sym, -0.05, x0, Lanczos(; krylovdim = 6, maxiter = 30, tol = 1.0e-7, verbosity = SILENT_LEVEL, basis = sb))
     @test ie.converged == 1
     @test xe ≈ exp(-0.05 * A_sym) * x0 atol = 1.0e-6
+end
+
+@testset "release! regressions: proto, aliasing/copy-in bases, CG identity, OOP, BlockLanczos, real*solve, iterate, NaN-poisoned StridedBasis" begin
+    m = 16
+    A_sym = [i == j ? Float64(2 * m + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:m, j in 1:m]
+    B_spd = [i == j ? Float64(m + 2 + (i % 3)) : 1.0 / Float64((i - j)^2 + 4) for i in 1:m, j in 1:m]
+    A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+    A_nsc = [i == j ? ComplexF64(i, 1) : ComplexF64(((i * 7 + j * 13) % 19) - 9, ((i * 3 + j * 11) % 17) - 8) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+    A_rect = [Float64(((i * 7 + j * 13) % 23) - 11) / Float64(10 + i + j) + (i == j ? 2.0 : 0.0) for i in 1:(m + 4), j in 1:(m - 2)]
+    x0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+    x1_raw = [Float64(((i * 11 + 10) % 17) - 8) / 5.0 for i in 1:m]
+    z0_raw = ComplexF64.(x0_raw, x1_raw)
+    xr_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:(m + 4)]
+
+    f_cv = A -> (v -> _cv_new(A * _cv_check(v)))
+    f_cv_bi(A) = (local g; g(v, ::Val{C}) where {C} = _cv_new((C ? A' : A) * _cv_check(v)); g)
+    f_csv = A -> (v -> _csv_new(A * _csv_check(v)))
+    f_csv_bi(A) = (local g; g(v, ::Val{C}) where {C} = _csv_new((C ? A' : A) * _csv_check(v)); g)
+    f_fcv = A -> (v -> _fcv_new(A * _fcv_check(v)))
+    f_fcv_bi(A) = (local g; g(v, ::Val{C}) where {C} = _fcv_new((C ? A' : A) * _fcv_check(v)); g)
+
+    _CV_TRACKING[] = true
+    try
+        # Trait contract
+        @test copies_on_push(OrthonormalBasis{Vector{Float64}}) == false
+        @test copies_on_push(TrackingBasis{Vector{Float64}}) == false
+        @test copies_on_push(StridedBasis{Vector{Float64}, Float64, Matrix{Float64}, Vector{Float64}, Nothing, Vector{Float64}, Vector{Float64}}) == true
+        @test copies_on_push(CopyInBasis{Vector{Float64}}) == true
+
+        # 1. Poisoned FlatCountingVec + StridedBasisSpec: proto MUST stay live
+        empty!(_FCV_REGISTRY)
+        x0 = _fcv_new(copy(x0_raw))
+        it_a = ArnoldiIterator(f_fcv(A_nsr), x0; basis = StridedBasisSpec(), maxdim = 6)
+        fact_a = initialize(it_a; verbosity = SILENT_LEVEL)
+        @test !fact_a.V.proto.released
+        expand!(it_a, fact_a; verbosity = SILENT_LEVEL)
+        @test !fact_a.V.proto.released
+        shrink!(fact_a, 1; verbosity = SILENT_LEVEL)
+        @test !fact_a.V.proto.released
+        release_basis!(fact_a.V)
+        @test !x0.released && all(v -> v.release_count <= 1, values(_FCV_REGISTRY))
+
+        empty!(_FCV_REGISTRY)
+        x0 = _fcv_new(copy(x0_raw))
+        it_l = LanczosIterator(f_fcv(A_sym), x0; basis = StridedBasisSpec(), maxdim = 6)
+        fact_l = initialize(it_l; verbosity = SILENT_LEVEL)
+        @test !fact_l.V.proto.released
+        expand!(it_l, fact_l; verbosity = SILENT_LEVEL)
+        @test !fact_l.V.proto.released
+        shrink!(fact_l, 1; verbosity = SILENT_LEVEL)
+        @test !fact_l.V.proto.released
+        release_basis!(fact_l.V)
+        @test !x0.released && all(v -> v.release_count <= 1, values(_FCV_REGISTRY))
+
+        empty!(_FCV_REGISTRY)
+        x0 = _fcv_new(copy(xr_raw))
+        it_g = GKLIterator(f_fcv_bi(A_rect), x0; basis = StridedBasisSpec(), maxdim = 6)
+        fact_g = initialize(it_g; verbosity = SILENT_LEVEL)
+        @test !fact_g.U.proto.released && !fact_g.V.proto.released
+        expand!(it_g, fact_g; verbosity = SILENT_LEVEL)
+        @test !fact_g.U.proto.released && !fact_g.V.proto.released
+        shrink!(fact_g, 1; verbosity = SILENT_LEVEL)
+        @test !fact_g.U.proto.released && !fact_g.V.proto.released
+        release_basis!(fact_g.U); release_basis!(fact_g.V)
+        @test !x0.released && all(v -> v.release_count <= 1, values(_FCV_REGISTRY))
+
+        # 2. Custom aliasing TrackingBasisSpec (default copies_on_push == false -> conservative)
+        tb_spec = TrackingBasisSpec(Int[])
+        for fn in (
+            () -> (x = _cv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_cv(A_sym), x, 2, :SR, Lanczos(; krylovdim = 6, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = tb_spec)); ((x,), (vs, inf.residual))),
+            () -> (x = _cv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_cv(A_nsr), x, 2, :LR, Arnoldi(; krylovdim = 6, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = tb_spec)); ((x,), (vs, inf.residual))),
+            () -> (x = _cv_new(copy(xr_raw)); (_, lv, rv, inf) = svdsolve(f_cv_bi(A_rect), x, 2, :LR, GKL(; krylovdim = 6, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = tb_spec)); ((x,), (lv, rv, inf.residual))),
+            () -> (b = _cv_new(copy(x0_raw)); x = _cv_new(zeros(m)); (s, inf) = linsolve(f_cv(A_nsr), b, x, GMRES(; krylovdim = 5, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = tb_spec)); ((b, x), (s, inf.residual))),
+            () -> (x = _cv_new(copy(x0_raw)); (_, vs, inf) = geneigsolve((f_cv(A_sym), f_cv(B_spd)), x, 2, :SR, GolubYe(; krylovdim = 7, maxiter = 15, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = tb_spec)); ((x,), (vs, inf.residual))),
+        )
+            _cv_reset!()
+            inputs, outputs = fn()
+            _assert_safety(inputs, outputs)
+        end
+
+        # 3. Custom CopyInBasisSpec (copies_on_push == true -> eager release works safely)
+        cib_spec = CopyInBasisSpec()
+        for fn in (
+            () -> (x = _cv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_cv(A_sym), x, 2, :SR, Lanczos(; krylovdim = 6, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = cib_spec)); ((x,), (vs, inf.residual))),
+            () -> (x = _cv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_cv(A_nsr), x, 2, :LR, Arnoldi(; krylovdim = 6, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = cib_spec)); ((x,), (vs, inf.residual))),
+            () -> (x = _cv_new(copy(xr_raw)); (_, lv, rv, inf) = svdsolve(f_cv_bi(A_rect), x, 2, :LR, GKL(; krylovdim = 6, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = cib_spec)); ((x,), (lv, rv, inf.residual))),
+            () -> (b = _cv_new(copy(x0_raw)); x = _cv_new(zeros(m)); (s, inf) = linsolve(f_cv(A_nsr), b, x, GMRES(; krylovdim = 5, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = cib_spec)); ((b, x), (s, inf.residual))),
+            () -> (x = _cv_new(copy(x0_raw)); (_, vs, inf) = geneigsolve((f_cv(A_sym), f_cv(B_spd)), x, 2, :SR, GolubYe(; krylovdim = 7, maxiter = 15, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = cib_spec)); ((x,), (vs, inf.residual))),
+        )
+            _cv_reset!()
+            inputs, outputs = fn()
+            @test _assert_safety(inputs, outputs) > 0
+        end
+
+        # 4. CG with identity operator (q === p)
+        for tol in (0.0, 1.0e-12)
+            _cv_reset!()
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            sol, inf = linsolve(identity, b, x0, CG(; maxiter = 5, tol = tol, verbosity = SILENT_LEVEL))
+            tol > 0 && @test sol.data ≈ x0_raw atol = 1.0e-10
+            _assert_safety((b, x0), (sol, inf.residual))
+        end
+
+        # 5. Out-of-place scale!!/add!! across solvers
+        for fn in (
+            () -> (x = _csv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_csv(A_sym), x, 2, :SR, Lanczos(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((x,), (vs, inf.residual))),
+            () -> (x = _csv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_csv(A_nsr), x, 2, :LR, Arnoldi(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((x,), (vs, inf.residual))),
+            () -> (x = _csv_new(copy(xr_raw)); (_, lv, rv, inf) = svdsolve(f_csv_bi(A_rect), x, 2, :LR, GKL(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((x,), (lv, rv, inf.residual))),
+            () -> (b = _csv_new(copy(x0_raw)); x = _csv_new(zeros(m)); (s, inf) = linsolve(f_csv(A_nsr), b, x, GMRES(; krylovdim = 5, maxiter = 15, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((b, x), (s, inf.residual))),
+            () -> (b = _csv_new(copy(x0_raw)); x = _csv_new(zeros(m)); (s, inf) = linsolve(f_csv(A_nsr), b, x, GMRES(; krylovdim = 6, deflationdim = 2, maxiter = 15, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((b, x), (s, inf.residual))),
+            () -> (b = _csv_new(copy(x0_raw)); x = _csv_new(zeros(m)); (s, inf) = linsolve(f_csv(A_sym), b, x, CG(; maxiter = 30, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((b, x), (s, inf.residual))),
+            () -> (b = _csv_new(copy(x0_raw)); x = _csv_new(zeros(m)); (s, inf) = linsolve(f_csv(A_nsr), b, x, BiCGStab(; maxiter = 30, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((b, x), (s, inf.residual))),
+            () -> (v = _csv_new(copy(x0_raw)); w = _csv_new(copy(x1_raw)); (_, (rv, lv), (iv, iw)) = bieigsolve(f_csv_bi(A_nsr), v, w, 2, :LR, BiArnoldi(; krylovdim = 8, maxiter = 25, tol = 1.0e-8, verbosity = SILENT_LEVEL)); ((v, w), (rv, lv, iv.residual, iw.residual))),
+            () -> (x = _csv_new(copy(x0_raw)); (_, vs, inf) = geneigsolve((f_csv(A_sym), f_csv(B_spd)), x, 2, :SR, GolubYe(; krylovdim = 7, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL)); ((x,), (vs, inf.residual))),
+            () -> (b = _csv_new(copy(xr_raw)); (s, inf) = lssolve(f_csv_bi(A_rect), b, LSMR(; krylovdim = 6, maxiter = 30, tol = 1.0e-9, verbosity = SILENT_LEVEL)); ((b,), (s, inf.residual))),
+            () -> (x = _csv_new(copy(x0_raw)); y = _csv_new(copy(x1_raw)); (s, _) = expintegrator(f_csv(A_nsr), 0.05, (x, y), Arnoldi(; krylovdim = 5, maxiter = 30, tol = 1.0e-7, verbosity = SILENT_LEVEL)); ((x, y), (s,))),
+        )
+            empty!(_CSV_REGISTRY)
+            inputs, outputs = fn()
+            @test _assert_reg_safety(_CSV_REGISTRY, inputs, outputs) > 0
+        end
+
+        # 6. BlockLanczos (normal + rank-deflated where R_size < bs)
+        _cv_reset!()
+        bx = Block([_cv_new([Float64(((i * (j + 5) * 7 + j * 11) % 23) - 11) / 5.0 for i in 1:m]) for j in 1:3])
+        _, vs, inf = eigsolve(f_cv(A_sym), bx, 2, :SR, BlockLanczos(; krylovdim = 9, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test inf.converged >= 2
+        @test _assert_safety(bx.vec, (vs, inf.residual)) > 0
+
+        _cv_reset!()
+        D_mat = Matrix(Diagonal(collect(1.0:Float64(m))))
+        e1 = zeros(m); e1[1] = 1.0
+        v2 = [Float64(i) for i in 1:m]; v2[1] = 0.0
+        bx_def = Block([_cv_new(e1), _cv_new(v2)])
+        _, vs_d, inf_d = eigsolve(f_cv(D_mat), bx_def, 2, :SR, BlockLanczos(; krylovdim = 6, maxiter = 15, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test _assert_safety(bx_def.vec, (vs_d, inf_d.residual)) > 0
+
+        # 7. real*solve (InnerProductVec)
+        _cv_reset!()
+        z0 = _cv_new(copy(z0_raw))
+        f_re = v -> _cv_new(A_sym * _cv_check(v) .+ 0.05 .* conj.(_cv_check(v)))
+        _, vs_re, inf_re = realeigsolve(f_re, z0, 2, :LR, Arnoldi(; krylovdim = 8, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test _assert_safety((z0,), (vs_re, inf_re.residual)) > 0
+
+        for alg in (
+            GMRES(; krylovdim = 6, maxiter = 15, tol = 1.0e-10, verbosity = SILENT_LEVEL),
+            BiCGStab(; maxiter = 30, tol = 1.0e-10, verbosity = SILENT_LEVEL),
+        )
+            _cv_reset!()
+            b = _cv_new(copy(z0_raw))
+            x0 = _cv_new(zeros(ComplexF64, m))
+            f_rl = v -> _cv_new(A_nsc * _cv_check(v))
+            s_rl, inf_rl = reallinsolve(f_rl, b, x0, alg, 10.0, 1.0)
+            @test _assert_safety((b, x0), (s_rl, inf_rl.residual)) > 0
+        end
+
+        _cv_reset!()
+        b = _cv_new(copy(z0_raw))
+        x0 = _cv_new(zeros(ComplexF64, m))
+        s_cg, inf_cg = reallinsolve(f_cv(A_sym), b, x0, CG(; maxiter = 30, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test _assert_safety((b, x0), (s_cg, inf_cg.residual)) > 0
+
+        _cv_reset!()
+        b = _cv_new(copy(z0_raw))
+        f_ls(v, ::Val{C}) where {C} = _cv_new((C ? A_nsc' : A_nsc) * _cv_check(v))
+        s_ls, inf_ls = reallssolve(f_ls, b, LSMR(; krylovdim = 6, maxiter = 30, tol = 1.0e-8, verbosity = SILENT_LEVEL), 1.0)
+        @test _assert_safety((b,), (s_ls, inf_ls.residual)) > 0
+
+        # 8. Base.iterate + manual initialize/expand!/shrink!/keepvecs=false
+        _cv_reset!()
+        x0 = _cv_new(copy(x0_raw))
+        prev_r = nothing
+        for (step, fact_it) in enumerate(LanczosIterator(f_cv(A_sym), x0))
+            @test !x0.released
+            @test !fact_it.r.released
+            prev_r !== nothing && @test !prev_r.released
+            prev_r = fact_it.r
+            step == 4 && break
+        end
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+
+        _cv_reset!()
+        x0 = _cv_new(copy(x0_raw))
+        it_nk = LanczosIterator(f_cv(A_sym), x0, ModifiedGramSchmidt(), false)
+        fact_nk = initialize(it_nk; verbosity = SILENT_LEVEL)
+        for _ in 1:5
+            expand!(it_nk, fact_nk; verbosity = SILENT_LEVEL)
+        end
+        @test length(fact_nk.V) <= 2 && !fact_nk.r.released && !x0.released
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        release_basis!(fact_nk.V)
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        empty!(_CSV_REGISTRY)
+        empty!(_FCV_REGISTRY)
+    end
+
+    # 9. NaN-poisoned StridedBasis backing matrix (real poisoned unaliasing check)
+    fp = A -> (v -> PoisonVec{eltype(v.data)}(A * Vector(v.data)))
+    fpbi(A) = (local g; g(v, ::Val{C}) where {C} = PoisonVec{eltype(v.data)}((C ? A' : A) * Vector(v.data)); g)
+    sb = StridedBasisSpec()
+    for fn in (
+        () -> eigsolve(fp(A_sym), PoisonVec{Float64}(copy(x0_raw)), 3, :SR, Lanczos(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> eigsolve(fp(A_nsr), PoisonVec{Float64}(copy(x0_raw)), 3, :LR, Arnoldi(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> schursolve(fp(A_nsr), PoisonVec{Float64}(copy(x0_raw)), 3, :LR, Arnoldi(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> svdsolve(fpbi(A_rect), PoisonVec{Float64}(copy(xr_raw)), 2, :LR, GKL(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> bieigsolve(fpbi(A_nsr), PoisonVec{Float64}(copy(x0_raw)), PoisonVec{Float64}(copy(x1_raw)), 2, :LR, BiArnoldi(; krylovdim = 8, maxiter = 20, tol = 1.0e-8, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> geneigsolve((fp(A_sym), fp(B_spd)), PoisonVec{Float64}(copy(x0_raw)), 2, :SR, GolubYe(; krylovdim = 7, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> linsolve(fp(A_nsr), PoisonVec{Float64}(copy(x0_raw)), PoisonVec{Float64}(zeros(m)), GMRES(; krylovdim = 5, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> lssolve(fpbi(A_rect), PoisonVec{Float64}(copy(xr_raw)), LSMR(; krylovdim = 6, maxiter = 30, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> expintegrator(fp(A_nsr), 0.05, (PoisonVec{Float64}(copy(x0_raw)), PoisonVec{Float64}(copy(x1_raw))), Arnoldi(; krylovdim = 5, maxiter = 30, tol = 1.0e-7, verbosity = SILENT_LEVEL, basis = sb)),
+        () -> eigsolve(fp(A_sym), Block([PoisonVec{Float64}([Float64(((i * (j + 5) * 7 + j * 11) % 23) - 11) / 5.0 for i in 1:m]) for j in 1:3]), 2, :SR, BlockLanczos(; krylovdim = 9, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = sb)),
+    )
+        _PMAT_POISONED[] = 0
+        res = fn()
+        @test _PMAT_POISONED[] > 0
+        _check_no_nan(res)
+        inf = res[end]
+        inf isa KrylovKit.ConvergenceInfo && _check_no_nan(inf.residual)
+        inf isa Tuple && foreach(ci -> _check_no_nan(ci.residual), inf)
+    end
 end
