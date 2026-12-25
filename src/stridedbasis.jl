@@ -195,7 +195,9 @@ Default: `fv = flatstorage(proto); similar(fv, eltype(fv), (length(fv), maxdim))
 """
 function flatalloc(proto, maxdim::Int)
     fv = flatstorage(proto)
-    return similar(fv, eltype(fv), (length(fv), maxdim))
+    out = similar(fv, eltype(fv), (length(fv), maxdim))
+    _release_derived!(proto, fv)
+    return out
 end
 
 # ==============================================================================
@@ -219,17 +221,21 @@ end
     _release_colview!(cv) -> nothing
 
 Internal hook called on cached column views in `StridedBasis.colvecs` before releasing
-`b.data` (and on any throwaway intermediate column view returned by `_column_view` when
-`wrapflat` produces a distinct wrapper object, e.g. `N >= 2` `CuArray` reshape).
-Defaults to a no-op; extended in `ext/KrylovKitCUDAExt.jl` (and downstream extensions
-such as `TensorKitKrylovKitExt` for wrapped `CuTensorMap` views).
+`b.data`. Defaults to a no-op; extended in `ext/KrylovKitCUDAExt.jl` (and downstream
+extensions such as `TensorKitKrylovKitExt` for wrapped `CuTensorMap` views).
 """
 @inline _release_colview!(cv) = nothing
 
-@inline function _release_derived!(parent, child)
-    child !== parent && _release_colview!(child)
-    return nothing
-end
+"""
+    _release_derived!(parent, child) -> nothing
+
+Internal hook to release a genuinely derived temporary view `child` created from `parent`
+(sharing `parent`'s underlying storage refcount). Defaults to a no-op so wrapper types whose
+`flatstorage` returns an owned field (e.g. `TensorMap`, `WrapVec`) are never freed;
+`ext/KrylovKitCUDAExt.jl` specializes on `(::CuArray, ::CuArray)` and checks
+`child !== parent && sizeof(child) > 0 && child.data.rc === parent.data.rc`.
+"""
+@inline _release_derived!(parent, child) = nothing
 
 function _build_colvecs(data::M, proto::P, maxdim::Int) where {S <: Number, M <: AbstractMatrix{S}, P}
     n = size(data, 1)
@@ -376,7 +382,9 @@ end
 
 function allocate_basis(::StridedBasisSpec, v::T, maxdim::Int) where {T}
     fv = flatstorage(v)
-    if fv === nothing || !isbitstype(eltype(fv))
+    ok = fv !== nothing && isbitstype(eltype(fv))
+    _release_derived!(v, fv)
+    if !ok
         return allocate_basis(OrthonormalBasisSpec(), v, maxdim)
     end
     data = flatalloc(v, maxdim)

@@ -410,3 +410,107 @@ end
     # Keep live inputs untouched and free test scratch cleanly
     @test length(b_rhs) == n_big && length(sol_g) == n_big && length(vecs_e[1]) == n_big
 end
+
+using VectorInterface: VectorInterface
+
+# Wrapper vector whose `flatstorage` returns an OWNED `CuVector` field (like CuTensorMap
+# or MPSKit QP vectors): `_release_derived!` MUST NEVER free `w.data`!
+struct WrapCuVec{T <: Number}
+    data::CuVector{T}
+end
+KrylovKit.flatstorage(w::WrapCuVec) = w.data
+KrylovKit.wrapflat(::WrapCuVec, col::CuVector) = WrapCuVec(col)
+KrylovKit.innerweights(::WrapCuVec) = nothing
+KrylovKit.flatalloc(w::WrapCuVec, maxdim::Int) = similar(w.data, eltype(w.data), length(w.data), maxdim)
+
+VectorInterface.scalartype(::Type{WrapCuVec{T}}) where {T} = T
+VectorInterface.zerovector(w::WrapCuVec, ::Type{S}) where {S <: Number} = WrapCuVec(fill!(similar(w.data, S), zero(S)))
+VectorInterface.zerovector(w::WrapCuVec) = VectorInterface.zerovector(w, eltype(w.data))
+VectorInterface.zerovector!(w::WrapCuVec) = (fill!(w.data, zero(eltype(w.data))); w)
+VectorInterface.zerovector!!(w::WrapCuVec) = VectorInterface.zerovector!(w)
+VectorInterface.scale(w::WrapCuVec, α::Number) = WrapCuVec(α .* w.data)
+VectorInterface.scale!(w::WrapCuVec, α::Number) = (w.data .*= α; w)
+VectorInterface.scale!(y::WrapCuVec, x::WrapCuVec, α::Number) = (y.data .= α .* x.data; y)
+VectorInterface.scale!!(w::WrapCuVec, α::Number) = eltype(w.data) == promote_type(eltype(w.data), typeof(α)) ? VectorInterface.scale!(w, α) : VectorInterface.scale(w, α)
+VectorInterface.scale!!(y::WrapCuVec, x::WrapCuVec, α::Number) = eltype(y.data) == promote_type(eltype(y.data), eltype(x.data), typeof(α)) ? VectorInterface.scale!(y, x, α) : VectorInterface.scale(x, α)
+VectorInterface.add(y::WrapCuVec, x::WrapCuVec, α::Number, β::Number) = WrapCuVec(β .* y.data .+ α .* x.data)
+VectorInterface.add!(y::WrapCuVec, x::WrapCuVec, α::Number, β::Number) = (y.data .= β .* y.data .+ α .* x.data; y)
+VectorInterface.add!!(y::WrapCuVec, x::WrapCuVec, α::Number, β::Number) = eltype(y.data) == promote_type(eltype(y.data), eltype(x.data), typeof(α), typeof(β)) ? VectorInterface.add!(y, x, α, β) : VectorInterface.add(y, x, α, β)
+VectorInterface.inner(x::WrapCuVec, y::WrapCuVec) = LinearAlgebra.dot(x.data, y.data)
+VectorInterface.norm(x::WrapCuVec) = LinearAlgebra.norm(x.data)
+LinearAlgebra.norm(x::WrapCuVec) = LinearAlgebra.norm(x.data)
+KrylovKit.release!(w::WrapCuVec) = KrylovKit.release!(w.data)
+
+@testset "GPU StridedBasis wrapper vector (owned CuVector field) UAF guard" begin
+    n_w = 128
+    d_w = CuArray(Float32.(collect(1:n_w)))
+    op_w = w -> WrapCuVec(d_w .* w.data)
+
+    raw_w0 = CUDA.randn(Float32, n_w)
+    orig_w0 = Array(raw_w0)
+    w0 = WrapCuVec(raw_w0)
+
+    # Direct _release_derived! guards: wrapper parent is a no-op; distinct CuArray parent is a no-op
+    @test w0.data.data.rc.count[] == 1
+    KrylovKit._release_derived!(w0, w0.data)
+    @test w0.data.data.rc.count[] == 1
+    @test Array(w0.data) == orig_w0
+
+    va = CUDA.zeros(Float32, n_w)
+    vb = CUDA.ones(Float32, n_w)
+    KrylovKit._release_derived!(va, vb)
+    @test vb.data.rc.count[] == 1
+    @test Array(vb) == ones(Float32, n_w)
+    KrylovKit.release!(va)
+    KrylovKit.release!(vb)
+
+    # Manual StridedBasis lifecycle: allocate, push!, setindex!, pop!, popfirst!, copy_basis, release_basis!
+    bw = allocate_basis(StridedBasisSpec(), w0, 6)
+    @test w0.data.data.rc.count[] == 1
+    @test Array(w0.data) == orig_w0
+
+    w1 = WrapCuVec(CUDA.randn(Float32, n_w))
+    orig_w1 = Array(w1.data)
+    push!(bw, w0)
+    push!(bw, w1)
+    @test w0.data.data.rc.count[] == 1 && w1.data.data.rc.count[] == 1
+    @test Array(w0.data) == orig_w0 && Array(w1.data) == orig_w1
+
+    bw[1] = w1
+    @test w1.data.data.rc.count[] == 1 && Array(w1.data) == orig_w1
+    @test Array(bw[1].data) ≈ orig_w1
+
+    bw_copy = KrylovKit.copy_basis(bw)
+    @test Array(bw_copy[2].data) ≈ orig_w1
+
+    popped = pop!(bw)
+    @test popped.data.data.rc.count[] == 1 && Array(popped.data) ≈ orig_w1
+    popped1 = popfirst!(bw)
+    @test popped1.data.data.rc.count[] == 1 && Array(popped1.data) ≈ orig_w1
+    KrylovKit.release_basis!(bw_copy)
+    KrylovKit.release_basis!(bw)
+    # Callers' owned vectors and popped copies MUST remain live after release_basis!
+    @test w0.data.data.rc.count[] == 1 && Array(w0.data) == orig_w0
+    @test w1.data.data.rc.count[] == 1 && Array(w1.data) == orig_w1
+    @test popped.data.data.rc.count[] == 1 && Array(popped.data) ≈ orig_w1
+    @test popped1.data.data.rc.count[] == 1 && Array(popped1.data) ≈ orig_w1
+
+    # eigsolve with StridedBasis on WrapCuVec
+    vals_w, vecs_w, info_w = eigsolve(op_w, w0, 1, :SR, Lanczos(; krylovdim = 16, maxiter = 30, tol = 1.0f-3, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    @test info_w.converged >= 1
+    @test isapprox(vals_w[1], 1.0f0; atol = 1.0f-2)
+    @test w0.data.data.rc.count[] == 1 && Array(w0.data) == orig_w0
+    @test vecs_w[1].data.data.rc.count[] >= 1
+    @test info_w.residual[1].data.data.rc.count[] >= 1
+
+    # linsolve (GMRES) with StridedBasis on WrapCuVec
+    wb = WrapCuVec(CUDA.randn(Float32, n_w))
+    orig_wb = Array(wb.data)
+    wx0 = WrapCuVec(CUDA.zeros(Float32, n_w))
+    sol_w, info_gw = linsolve(op_w, wb, wx0, GMRES(; krylovdim = 10, maxiter = 10, tol = 1.0f-3, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    @test info_gw.converged == 1
+    @test wb.data.data.rc.count[] == 1 && Array(wb.data) == orig_wb
+    @test wx0.data.data.rc.count[] == 1
+    @test sol_w.data.data.rc.count[] == 1
+    @test Array(d_w .* sol_w.data) ≈ orig_wb rtol = 1.0f-2
+end

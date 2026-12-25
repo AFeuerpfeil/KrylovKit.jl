@@ -93,19 +93,30 @@ end
 """
     KrylovKit._release_colview!(cv::CuArray)
 
-Internal hook to release a derived `CuArray` view via `CUDA.unsafe_free!(cv)` when
+Internal hook to release a derived `CuArray` column view via `CUDA.unsafe_free!(cv)` when
 `sizeof(cv) > 0`.
 
-Call ONLY from:
-- `_release_basis_storage!` after filtering `c.data.rc === d_rc` (so foreign views are
-  never freed), or
-- `KrylovKit._release_derived!(parent, child)` on freshly created temporary derived views
-  (`view`, `vec`, `reshape`, `flatstorage`) where `child !== parent`.
-
-Do not call directly on borrowed, returned, or unverified `CuArray` instances.
+Call ONLY from `_release_basis_storage!` after filtering `c.data.rc === d_rc` (so foreign
+views are never freed). Do not call directly on borrowed, returned, or unverified `CuArray`
+instances.
 """
 function KrylovKit._release_colview!(cv::CuArray)
     sizeof(cv) > 0 && CUDA.unsafe_free!(cv)
+    return nothing
+end
+
+"""
+    KrylovKit._release_derived!(parent::CuArray, child::CuArray)
+
+Release `child` only when it is a distinct, non-empty derived view sharing `parent`'s
+`DataRef` (`child.data.rc === parent.data.rc`). Wrapper parents (non-`CuArray`, such as
+`CuTensorMap` or structs owning a `CuVector` field) fall through to the core no-op so
+owned storage is never freed.
+"""
+function KrylovKit._release_derived!(parent::CuArray, child::CuArray)
+    if child !== parent && sizeof(child) > 0 && child.data.rc === parent.data.rc
+        CUDA.unsafe_free!(child)
+    end
     return nothing
 end
 
