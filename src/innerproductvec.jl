@@ -135,3 +135,5 @@ function VectorInterface.inner(v::InnerProductVec{F}, w::InnerProductVec{F}) whe
 end
 
 VectorInterface.norm(v::InnerProductVec) = sqrt(real(inner(v, v)))
+
+release!(v::InnerProductVec) = release!(v.vec)

@@ -16,3 +16,52 @@ Default basis specification that allocates a standard in-memory
 [`OrthonormalBasis`](@ref) backed by `Vector{T}`.
 """
 struct OrthonormalBasisSpec <: AbstractBasisSpec end
+
+"""
+    release!(x) -> nothing
+
+Opt-in eager-release hook for KrylovKit-owned workspace vectors and buffers that are
+provably dead (e.g. GPU tensors dropped on restart or overwritten temporaries).
+
+Defaults to a zero-cost no-op (`nothing`). Custom vector packages or CUDA extensions
+(e.g. `TensorKitKrylovKitExt`) may overload `KrylovKit.release!(x)` for their owned
+storage types — for example:
+
+```julia
+KrylovKit.release!(t::TensorMap{T,S,N1,N2,<:CuArray}) = ...
+```
+
+Safety contract:
+- KrylovKit calls `release!` **only** on objects that KrylovKit itself allocated (or
+  received as a fresh output from `apply`, `scale`, `add`, `zerovector`, etc.) and that
+  are provably dead at the call site.
+- KrylovKit **never** calls `release!` on user inputs (`x₀`, `b`, `u`, `v₀`, `w₀`),
+  returned solutions, vectors captured in `ConvergenceInfo`, or live basis slots.
+- Overload implementations **must** guard against shared/offset views (e.g. `StridedBasis`
+  column views or aliased slices) and must be idempotent or tolerate never being called.
+- For releasing an entire [`Basis`](@ref) container (and any backend scratch/pinned host
+  buffers), see [`release_basis!`](@ref).
+"""
+release!(x) = nothing
+
+"""
+    release_basis!(b::Basis) -> nothing
+
+Opt-in eager-release hook called by KrylovKit solvers inside `try ... finally` when a
+solver-allocated [`Basis`](@ref) container is no longer needed (after all returned
+vectors and residuals have been materialized independently of `b`).
+
+Defaults:
+- `release_basis!(b::Basis)`: no-op so custom bases choose exact ownership semantics
+  explicitly.
+- `release_basis!(b::OrthonormalBasis)`: calls `release!(v)` on each element in `b.basis`
+  and empties `b.basis`.
+- `release_basis!(b::StridedBasis)`: calls `release!` on `b.data` and scratch buffers
+  (`wbuf`, `buf`, `dhbuf`, `dUbuf`), clears all buffer references and `colvecs`, and resets
+  `b.k = 0` (`hUbuf` is cleared as well).
+
+Custom basis types (such as out-of-core or host-staged GPU bases) may overload
+`KrylovKit.release_basis!(b::MyBasis)` to free pinned host memory, mmap handles, or
+device staging rings immediately on solver return.
+"""
+release_basis!(b::Basis) = nothing

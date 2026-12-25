@@ -7,7 +7,10 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
     # Continue computing r = b - a₀ * x₀ - a₁ * operator(x₀)
     r = scale(b, one(T))
     r = iszero(α₀) ? r : add!!(r, x₀, -α₀)
-    r = add!!(r, y₀, -α₁)
+    r_new = add!!(r, y₀, -α₁)
+    _release_if_unaliased!(r, r_new, b, x₀)
+    _release_if_unaliased!(y₀, r_new, b, x₀)
+    r = r_new
     x = scale!!(zerovector(r), x₀, 1)
     normr = norm(r)
     S = typeof(normr)
@@ -42,119 +45,56 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             * norm of residual = $(normres2string(normr))
             * number of operations = $numops"""
         end
+        release!(r_shadow)
         return (x, ConvergenceInfo(0, r, normr, numiter, numops))
     end
 
-    ## BiCG part of the algorithm.
-    p = scale!!(zerovector(r), r, 1)
-    v = apply(operator, p, α₀, α₁)
-    numops += 1
-
-    σ = inner(r_shadow, v)
-    α = ρ / σ
-
-    s = scale!!(zerovector(r), r, 1)
-    s = add!!(s, v, -α) # half step residual
-
-    xhalf = scale!!(zerovector(x), x, 1)
-    xhalf = add!!(xhalf, p, +α) # half step iteration
-
-    normr = norm(s)
-
-    # Check for early return at half step.
-    if normr < tol
-        # Replace approximate residual with the actual residual.
-        s = scale!!(zerovector(b), b, 1)
-        s = add!!(s, apply(operator, xhalf, α₀, α₁), -1)
-        numops += 1
-
-        normr_act = norm(s)
-        if normr_act < tol
-            if alg.verbosity >= STARTSTOP_LEVEL
-                @info """BiCGStab linsolve converged at iteration $(numiter - 1 / 2):
-                * norm of residual = $(normres2string(normr_act))
-                * number of operations = $numops"""
-            end
-            return (xhalf, ConvergenceInfo(1, s, normr_act, numiter, numops))
-        end
-    end
-
-    ## GMRES part of the algorithm.
-    t = apply(operator, s, α₀, α₁)
-    numops += 1
-
-    ω = inner(t, s) / inner(t, t)
-
-    x = scale!!(x, xhalf, 1)
-    x = add!!(x, s, +ω) # full step iteration
-
-    r = scale!!(r, s, 1)
-    r = add!!(r, t, -ω) # full step residual
-
-    # Check for early return at full step.
-    normr = norm(r)
-    if normr < tol
-        # Replace approximate residual with the actual residual.
-        r = scale!!(r, b, 1)
-        r = add!!(r, apply(operator, x, α₀, α₁), -1)
-        numops += 1
-
-        normr_act = norm(r)
-        if normr_act < tol
-            if alg.verbosity >= STARTSTOP_LEVEL
-                @info """BiCGStab linsolve converged at iteration $(numiter):
-                * norm of residual = $(normres2string(normr_act))
-                * number of operations = $numops"""
-            end
-            return (x, ConvergenceInfo(1, r, normr_act, numiter, numops))
-        end
-    end
-    if alg.verbosity >= EACHITERATION_LEVEL
-        @info "BiCGStab linsolve in iteration $numiter: normres = $(normres2string(normr))"
-    end
-
-    while true
-        numiter += 1
-        ρold = ρ
-        ρ = inner(r_shadow, r)
-        β = (ρ / ρold) * (α / ω)
-
-        p = add!!(p, v, -ω)
-        p = add!!(p, r, 1, β)
-
+    p = nothing
+    v = nothing
+    s = nothing
+    xhalf = nothing
+    t = nothing
+    ret_x = x
+    ret_r = r
+    try
+        ## BiCG part of the algorithm.
+        p = scale!!(zerovector(r), r, 1)
         v = apply(operator, p, α₀, α₁)
         numops += 1
 
         σ = inner(r_shadow, v)
         α = ρ / σ
 
-        s = scale!!(s, r, 1)
+        s = scale!!(zerovector(r), r, 1)
         s = add!!(s, v, -α) # half step residual
 
-        xhalf = scale!!(xhalf, x, 1)
+        xhalf = scale!!(zerovector(x), x, 1)
         xhalf = add!!(xhalf, p, +α) # half step iteration
 
         normr = norm(s)
 
-        # Check for return at half step.
+        # Check for early return at half step.
         if normr < tol
-            # Compute non-approximate residual.
-            s = scale!!(zerovector(b), b, 1)
-            s = add!!(s, apply(operator, xhalf, α₀, α₁), -1)
+            # Replace approximate residual with the actual residual.
+            s_tmp = scale!!(zerovector(b), b, 1)
+            Axh = apply(operator, xhalf, α₀, α₁)
+            s_tmp = add!!(s_tmp, Axh, -1)
+            _release_if_unaliased!(Axh, s_tmp, xhalf, b, x₀)
             numops += 1
 
-            normr_act = norm(s)
+            normr_act = norm(s_tmp)
             if normr_act < tol
                 if alg.verbosity >= STARTSTOP_LEVEL
                     @info """BiCGStab linsolve converged at iteration $(numiter - 1 / 2):
                     * norm of residual = $(normres2string(normr_act))
                     * number of operations = $numops"""
                 end
-                return (xhalf, ConvergenceInfo(1, s, normr_act, numiter, numops))
+                ret_x = xhalf
+                ret_r = s_tmp
+                return (xhalf, ConvergenceInfo(1, s_tmp, normr_act, numiter, numops))
             end
-        end
-        if alg.verbosity >= EACHITERATION_LEVEL
-            @info "BiCGStab linsolve in iteration $(numiter - 1 / 2): normres = $(normres2string(normr))"
+            release!(s)
+            s = s_tmp
         end
 
         ## GMRES part of the algorithm.
@@ -169,12 +109,14 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
         r = scale!!(r, s, 1)
         r = add!!(r, t, -ω) # full step residual
 
-        # Check for return at full step.
+        # Check for early return at full step.
         normr = norm(r)
         if normr < tol
             # Replace approximate residual with the actual residual.
             r = scale!!(r, b, 1)
-            r = add!!(r, apply(operator, x, α₀, α₁), -1)
+            Ax = apply(operator, x, α₀, α₁)
+            r = add!!(r, Ax, -1)
+            _release_if_unaliased!(Ax, r, x, b, x₀)
             numops += 1
 
             normr_act = norm(r)
@@ -184,20 +126,126 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
                     * norm of residual = $(normres2string(normr_act))
                     * number of operations = $numops"""
                 end
+                ret_x = x
+                ret_r = r
                 return (x, ConvergenceInfo(1, r, normr_act, numiter, numops))
             end
-        end
-        if numiter >= maxiter
-            if alg.verbosity >= WARN_LEVEL
-                @warn """BiCGStab linsolve stopped without converging after $numiter iterations:
-                * norm of residual = $(normres2string(normr))
-                * number of operations = $numops"""
-            end
-            return (x, ConvergenceInfo(0, r, normr, numiter, numops))
         end
         if alg.verbosity >= EACHITERATION_LEVEL
             @info "BiCGStab linsolve in iteration $numiter: normres = $(normres2string(normr))"
         end
+
+        while true
+            numiter += 1
+            ρold = ρ
+            ρ = inner(r_shadow, r)
+            β = (ρ / ρold) * (α / ω)
+
+            p = add!!(p, v, -ω)
+            p = add!!(p, r, 1, β)
+
+            v_new = apply(operator, p, α₀, α₁)
+            _release_if_unaliased!(v, v_new, x, r, b, x₀, p, s, xhalf, r_shadow)
+            v = v_new
+            numops += 1
+
+            σ = inner(r_shadow, v)
+            α = ρ / σ
+
+            s = scale!!(s, r, 1)
+            s = add!!(s, v, -α) # half step residual
+
+            xhalf = scale!!(xhalf, x, 1)
+            xhalf = add!!(xhalf, p, +α) # half step iteration
+
+            normr = norm(s)
+
+            # Check for return at half step.
+            if normr < tol
+                # Compute non-approximate residual.
+                s_tmp = scale!!(zerovector(b), b, 1)
+                Axh = apply(operator, xhalf, α₀, α₁)
+                s_tmp = add!!(s_tmp, Axh, -1)
+                _release_if_unaliased!(Axh, s_tmp, xhalf, b, x₀)
+                numops += 1
+
+                normr_act = norm(s_tmp)
+                if normr_act < tol
+                    if alg.verbosity >= STARTSTOP_LEVEL
+                        @info """BiCGStab linsolve converged at iteration $(numiter - 1 / 2):
+                        * norm of residual = $(normres2string(normr_act))
+                        * number of operations = $numops"""
+                    end
+                    ret_x = xhalf
+                    ret_r = s_tmp
+                    return (xhalf, ConvergenceInfo(1, s_tmp, normr_act, numiter, numops))
+                end
+                release!(s)
+                s = s_tmp
+            end
+            if alg.verbosity >= EACHITERATION_LEVEL
+                @info "BiCGStab linsolve in iteration $(numiter - 1 / 2): normres = $(normres2string(normr))"
+            end
+
+            ## GMRES part of the algorithm.
+            t_new = apply(operator, s, α₀, α₁)
+            _release_if_unaliased!(t, t_new, x, r, b, x₀, p, s, xhalf, r_shadow, v)
+            t = t_new
+            numops += 1
+
+            ω = inner(t, s) / inner(t, t)
+
+            x = scale!!(x, xhalf, 1)
+            x = add!!(x, s, +ω) # full step iteration
+
+            r = scale!!(r, s, 1)
+            r = add!!(r, t, -ω) # full step residual
+
+            # Check for return at full step.
+            normr = norm(r)
+            if normr < tol
+                # Replace approximate residual with the actual residual.
+                r = scale!!(r, b, 1)
+                Ax = apply(operator, x, α₀, α₁)
+                r = add!!(r, Ax, -1)
+                _release_if_unaliased!(Ax, r, x, b, x₀)
+                numops += 1
+
+                normr_act = norm(r)
+                if normr_act < tol
+                    if alg.verbosity >= STARTSTOP_LEVEL
+                        @info """BiCGStab linsolve converged at iteration $(numiter):
+                        * norm of residual = $(normres2string(normr_act))
+                        * number of operations = $numops"""
+                    end
+                    ret_x = x
+                    ret_r = r
+                    return (x, ConvergenceInfo(1, r, normr_act, numiter, numops))
+                end
+            end
+            if numiter >= maxiter
+                if alg.verbosity >= WARN_LEVEL
+                    @warn """BiCGStab linsolve stopped without converging after $numiter iterations:
+                    * norm of residual = $(normres2string(normr))
+                    * number of operations = $numops"""
+                end
+                ret_x = x
+                ret_r = r
+                return (x, ConvergenceInfo(0, r, normr, numiter, numops))
+            end
+            if alg.verbosity >= EACHITERATION_LEVEL
+                @info "BiCGStab linsolve in iteration $numiter: normres = $(normres2string(normr))"
+            end
+        end
+    finally
+        _release_if_unaliased!(r_shadow, ret_x, ret_r, b, x₀)
+        p !== nothing && _release_if_unaliased!(p, ret_x, ret_r, b, x₀)
+        v !== nothing && _release_if_unaliased!(v, ret_x, ret_r, b, x₀)
+        s !== nothing && _release_if_unaliased!(s, ret_x, ret_r, b, x₀)
+        xhalf !== nothing && _release_if_unaliased!(xhalf, ret_x, ret_r, b, x₀)
+        t !== nothing && _release_if_unaliased!(t, ret_x, ret_r, b, x₀)
+        _release_if_unaliased!(x, ret_x, ret_r, b, x₀)
+        _release_if_unaliased!(r, ret_x, ret_r, b, x₀)
     end
-    return
+    error("unreachable")
 end

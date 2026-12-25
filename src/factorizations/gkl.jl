@@ -43,6 +43,19 @@ copy_factorization(state::GKLFactorization) = GKLFactorization(
     copy(state.αs), copy(state.βs), deepcopy(state.r)
 )
 
+function _release_fact!(state::GKLFactorization, keep...)
+    U = state.U
+    V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(U, old_r) || _basis_contains_ref(V, old_r)
+    release_basis!(U)
+    release_basis!(V)
+    if !r_aliased && !_contains_id(old_r, keep)
+        release!(old_r)
+    end
+    return nothing
+end
+
 Base.length(F::GKLFactorization) = F.k
 Base.sizehint!(F::GKLFactorization, n) = begin
     sizehint!(F.U, n)
@@ -226,17 +239,22 @@ function initialize(iter::GKLIterator; verbosity::Int = KrylovDefaults.verbosity
     v = scale(v₀, one(T) / (α * β₀))
     if typeof(Av₀) == typeof(u)
         r = scale!!(Av₀, 1 / (α * β₀))
+        _release_if_unaliased!(Av₀, u₀, v₀, u, v, r)
     else
         r = scale!!(zerovector(u), Av₀, 1 / (α * β₀))
+        _release_if_unaliased!(Av₀, u₀, v₀, u, v, r)
     end
+    _release_if_unaliased!(v₀, u₀, u, v, r)
     r = add!!(r, u, -α)
     β = norm(r)
 
     maxdim = iter.maxdim
     U = allocate_basis(iter.basis, u, maxdim)
     push!(U, u)
+    U isa StridedBasis && u !== u₀ && release!(u)
     V = allocate_basis(iter.basis, v, maxdim)
     push!(V, v)
+    V isa StridedBasis && v !== u₀ && release!(v)
     S = real(T)
     αs = S[α]
     βs = S[β]
@@ -250,8 +268,11 @@ function initialize!(
         verbosity::Int = KrylovDefaults.verbosity[]
     )
     U = state.U
+    old_r = state.r
+    r_aliased = _basis_contains_ref(U, old_r)
     truncate!(U, 1)
-    V = empty!(state.V)
+    V = state.V
+    truncate!(V, 0)
     αs = empty!(state.αs)
     βs = empty!(state.βs)
 
@@ -259,7 +280,9 @@ function initialize!(
     u = U[1]
     v = apply_adjoint(iter.operator, u)
     α = norm(v)
-    v = scale!!(v, inv(α))
+    v_scaled = scale!!(v, inv(α))
+    _release_if_unaliased!(v, v_scaled, u, iter.u₀)
+    v = v_scaled
     r = apply_normal(iter.operator, v)
     r = add!!(r, u, -α)
     β = norm(r)
@@ -269,6 +292,9 @@ function initialize!(
     push!(αs, α)
     push!(βs, β)
     state.r = r
+    if !r_aliased && old_r !== r && old_r !== iter.u₀ && !_basis_contains_ref(U, old_r)
+        release!(old_r)
+    end
     if verbosity > EACHITERATION_LEVEL
         @info "GKL initiation at dimension 1: subspace normres = $(normres2string(β))"
     end
@@ -283,7 +309,7 @@ function expand!(
     V = state.V
     r = state.r
     pushscaled!!(U, r, 1 / βold)
-    v, r, α, β = gklrecurrence(iter.operator, U, V, βold, iter.orth)
+    v, r_new, α, β = gklrecurrence(iter.operator, U, V, βold, iter.orth)
 
     push!(V, v)
     push!(state.αs, α)
@@ -292,7 +318,10 @@ function expand!(
     #!iter.keepvecs && popfirst!(state.V) # remove oldest V if not keepvecs
 
     state.k += 1
-    state.r = r
+    state.r = r_new
+    if r !== r_new && r !== iter.u₀ && !_basis_contains_ref(U, r)
+        release!(r)
+    end
     if verbosity > EACHITERATION_LEVEL
         @info "GKL expension to dimension $(state.k): subspace normres = $(normres2string(β))"
     end
@@ -304,9 +333,11 @@ function shrink!(state::GKLFactorization, k; verbosity::Int = KrylovDefaults.ver
     length(state) <= k && return state
     U = state.U
     V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(U, old_r)
     truncate!(U, k + 1)
     truncate!(V, k + 1)
-    pop!(V)
+    release!(pop!(V))
     r = pop!(U)
     resize!(state.αs, k)
     resize!(state.βs, k)
@@ -315,7 +346,12 @@ function shrink!(state::GKLFactorization, k; verbosity::Int = KrylovDefaults.ver
     if verbosity > EACHITERATION_LEVEL
         @info "GKL reduction to dimension $k: subspace normres = $(normres2string(β))"
     end
-    state.r = scale!!(r, β)
+    r_new = scale!!(r, β)
+    state.r = r_new
+    _release_if_unaliased!(r, r_new)
+    if !r_aliased && old_r !== r && old_r !== r_new && !_basis_contains_ref(U, old_r)
+        release!(old_r)
+    end
     return state
 end
 

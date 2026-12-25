@@ -40,6 +40,17 @@ copy_factorization(state::ArnoldiFactorization) = ArnoldiFactorization(
     state.k, copy_basis(state.V), copy(state.H), deepcopy(state.r)
 )
 
+function _release_fact!(state::ArnoldiFactorization, keep...)
+    V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(V, old_r)
+    release_basis!(V)
+    if !r_aliased && !_contains_id(old_r, keep)
+        release!(old_r)
+    end
+    return nothing
+end
+
 Base.length(F::ArnoldiFactorization) = F.k
 Base.sizehint!(F::ArnoldiFactorization, n) = begin
     sizehint!(F.V, n)
@@ -172,8 +183,10 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
     if typeof(Ax₀) != typeof(v)
         r = add!!(zerovector(v), Ax₀, 1 / β₀)
+        _release_if_unaliased!(Ax₀, x₀, v, r)
     else
         r = scale!!(Ax₀, 1 / β₀)
+        _release_if_unaliased!(Ax₀, x₀, v, r)
     end
     βold = norm(r)
     r = add!!(r, v, -α)
@@ -195,6 +208,7 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     end
     V = allocate_basis(iter.basis, v, iter.maxdim)
     push!(V, v)
+    V isa StridedBasis && v !== x₀ && release!(v)
     H = T[α, β]
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"
@@ -207,6 +221,8 @@ function initialize!(
     )
     x₀ = iter.x₀
     V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(V, old_r)
     truncate!(V, 1)
     H = empty!(state.H)
 
@@ -217,6 +233,9 @@ function initialize!(
     state.k = 1
     push!(H, α, β)
     state.r = r
+    if !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
+        release!(old_r)
+    end
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"
     end
@@ -235,9 +254,12 @@ function expand!(
     pushscaled!!(V, r, 1 / β)
     m = length(H)
     resize!(H, m + k + 1)
-    r, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth)
+    r_new, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth)
     H[m + k + 1] = β
-    state.r = r
+    state.r = r_new
+    if r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
+        release!(r)
+    end
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi expansion to dimension $k: subspace normres = $(normres2string(β))"
     end
@@ -247,6 +269,8 @@ function shrink!(state::ArnoldiFactorization, k; verbosity::Int = KrylovDefaults
     length(state) <= k && return state
     V = state.V
     H = state.H
+    old_r = state.r
+    r_aliased = _basis_contains_ref(V, old_r)
     truncate!(V, k + 1)
     r = pop!(V)
     resize!(H, (k * k + 3 * k) >> 1)
@@ -255,7 +279,12 @@ function shrink!(state::ArnoldiFactorization, k; verbosity::Int = KrylovDefaults
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi reduction to dimension $k: subspace normres = $(normres2string(β))"
     end
-    state.r = scale!!(r, β)
+    r_new = scale!!(r, β)
+    state.r = r_new
+    _release_if_unaliased!(r, r_new)
+    if !r_aliased && old_r !== r && old_r !== r_new && !_basis_contains_ref(V, old_r)
+        release!(old_r)
+    end
     return state
 end
 

@@ -10,7 +10,10 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     # Continue computing r = b - a₀ * x₀ - a₁ * operator(x₀)
     r = scale(b, one(T))
     r = iszero(α₀) ? r : add!!(r, x₀, -α₀)
-    r = add!!(r, y₀, -α₁)
+    r_new = add!!(r, y₀, -α₁)
+    _release_if_unaliased!(r, r_new, b, x₀)
+    _release_if_unaliased!(y₀, r_new, b, x₀)
+    r = r_new
     x = scale!!(zerovector(r), x₀, 1)
     β = norm(r)
     S = typeof(β)
@@ -46,112 +49,135 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     y[1] = β
     y[2] = zero(T)
 
-    while true # restart loop
-        numiter += 1
-        # QR of the starting Hessenberg matrix; y[1:(k + 1)] holds the residual in the basis
-        # extended with residual(fact) / normres(fact)
-        k = length(fact)
-        H = rayleighquotient(fact)
-        for j in 1:k
-            _gmres_hessenbergcolumn!(R, gs, H, j, α₀, α₁)
-            hj = j < k ? H[j + 1, j] : normres(fact)
-            gs[j], R[j, j] = givens(R[j, j], α₁ * hj, j, j + 1)
-            lmul!(gs[j], y)
-        end
-        β = convert(S, abs(y[k + 1]))
-
-        while (!iszero(R[k, k]) && β > tol && length(fact) < krylovdim) # inner arnoldi loop
-            if alg.verbosity >= EACHITERATION_LEVEL
-                @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
-            end
-            fact = expand!(iter, fact; verbosity = SILENT_LEVEL)
-            numops += 1 # expand! applies the operator once
+    # Track whether `fact` owns resources that must be released on exit; `x` and returned `r`
+    # are owned by the caller and never released.
+    try
+        while true # restart loop
+            numiter += 1
+            # QR of the starting Hessenberg matrix; y[1:(k + 1)] holds the residual in the basis
+            # extended with residual(fact) / normres(fact)
             k = length(fact)
             H = rayleighquotient(fact)
-            _gmres_hessenbergcolumn!(R, gs, H, k, α₀, α₁)
-
-            # Compute new Givens rotations for final row and also apply to right hand side
-            if hypot(R[k, k], α₁ * normres(fact)) < tol
-                if alg.verbosity >= WARN_LEVEL
-                    @warn "$name linsolve in iteration $numiter; step $k: linear operator is singular in Krylov subspace"
-                end
-                # rotate all the weight into y[k + 1]
-                gs[k], y[k + 1] = givens(zero(T), y[k], k + 1, k)
-                y[k] = zero(T)
-                R[k, k] = zero(T)
-            else
-                gs[k], R[k, k] = givens(R[k, k], α₁ * normres(fact), k, k + 1)
-                y[k + 1] = zero(T)
-                lmul!(gs[k], y)
+            for j in 1:k
+                _gmres_hessenbergcolumn!(R, gs, H, j, α₀, α₁)
+                hj = j < k ? H[j + 1, j] : normres(fact)
+                gs[j], R[j, j] = givens(R[j, j], α₁ * hj, j, j + 1)
+                lmul!(gs[j], y)
             end
-
-            # New error
             β = convert(S, abs(y[k + 1]))
-        end
 
-        # Solve upper triangular system
-        if iszero(R[k, k]) && iszero(y[k])
-            ldiv!(UpperTriangular(R), y, 1:(k - 1))
-        else
-            ldiv!(UpperTriangular(R), y, 1:k)
-        end
-
-        # Update x
-        V = basis(fact)
-        x = unproject!!(x, V, view(y, 1:k), 1, 1)
-
-        kept = 0 # length of the factorization kept by a deflated restart
-        if β > tol && numiter < maxiter
-            if deflationdim > 0 && k == krylovdim && !iszero(R[k, k])
-                kept = _gmresdr_deflate!(fact, y, gs, α₀, α₁, deflationdim)
-            end
-            if kept == 0
-                # Recompute residual without reevaluating operator
-                w = residual(fact)
-                pushscaled!!(V, w, 1 / normres(fact))
-                for i in 1:k
-                    rmul!(V, gs[i]')
+            while (!iszero(R[k, k]) && β > tol && length(fact) < krylovdim) # inner arnoldi loop
+                if alg.verbosity >= EACHITERATION_LEVEL
+                    @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
                 end
-                r = scale!!(r, V[k + 1], y[k + 1])
+                fact = expand!(iter, fact; verbosity = SILENT_LEVEL)
+                numops += 1 # expand! applies the operator once
+                k = length(fact)
+                H = rayleighquotient(fact)
+                _gmres_hessenbergcolumn!(R, gs, H, k, α₀, α₁)
+
+                # Compute new Givens rotations for final row and also apply to right hand side
+                if hypot(R[k, k], α₁ * normres(fact)) < tol
+                    if alg.verbosity >= WARN_LEVEL
+                        @warn "$name linsolve in iteration $numiter; step $k: linear operator is singular in Krylov subspace"
+                    end
+                    # rotate all the weight into y[k + 1]
+                    gs[k], y[k + 1] = givens(zero(T), y[k], k + 1, k)
+                    y[k] = zero(T)
+                    R[k, k] = zero(T)
+                else
+                    gs[k], R[k, k] = givens(R[k, k], α₁ * normres(fact), k, k + 1)
+                    y[k + 1] = zero(T)
+                    lmul!(gs[k], y)
+                end
+
+                # New error
+                β = convert(S, abs(y[k + 1]))
             end
-        else
-            # Recompute residual and its norm explicitly, to ensure that no
-            # numerical errors have accumulated
-            r = scale!!(r, b, 1)
-            r = add!!(r, apply(operator, x, α₀, α₁), -1)
-            numops += 1
-            β = norm(r)
-            if β < tol
-                if alg.verbosity >= STARTSTOP_LEVEL
-                    @info """$name linsolve converged at iteration $numiter, step $k:
+
+            # Solve upper triangular system
+            if iszero(R[k, k]) && iszero(y[k])
+                ldiv!(UpperTriangular(R), y, 1:(k - 1))
+            else
+                ldiv!(UpperTriangular(R), y, 1:k)
+            end
+
+            # Update x
+            V = basis(fact)
+            x_new = unproject!!(x, V, view(y, 1:k), 1, 1)
+            _release_if_unaliased!(x, x_new, x₀, b, r)
+            x = x_new
+
+            kept = 0 # length of the factorization kept by a deflated restart
+            if β > tol && numiter < maxiter
+                if deflationdim > 0 && k == krylovdim && !iszero(R[k, k])
+                    kept = _gmresdr_deflate!(fact, y, gs, α₀, α₁, deflationdim)
+                end
+                if kept == 0
+                    # Recompute residual without reevaluating operator
+                    w = residual(fact)
+                    pushscaled!!(V, w, 1 / normres(fact))
+                    for i in 1:k
+                        rmul!(V, gs[i]')
+                    end
+                    r_old = r
+                    r_new = scale!!(r, V[k + 1], y[k + 1])
+                    if r_old !== r_new && r_old !== b && r_old !== x₀ && r_old !== x &&
+                            !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
+                        release!(r_old)
+                    end
+                    r = r_new
+                end
+            else
+                # Recompute residual and its norm explicitly, to ensure that no
+                # numerical errors have accumulated
+                r_old = r
+                r_tmp = scale!!(r, b, 1)
+                if r_old !== r_tmp && r_old !== b && r_old !== x₀ && r_old !== x &&
+                        !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
+                    release!(r_old)
+                end
+                Ax = apply(operator, x, α₀, α₁)
+                r_new = add!!(r_tmp, Ax, -1)
+                _release_if_unaliased!(Ax, r_new, x, b, x₀)
+                _release_if_unaliased!(r_tmp, r_new, x, b, x₀)
+                r = r_new
+                numops += 1
+                β = norm(r)
+                if β < tol
+                    if alg.verbosity >= STARTSTOP_LEVEL
+                        @info """$name linsolve converged at iteration $numiter, step $k:
+                        * norm of residual = $(normres2string(β))
+                        * number of operations = $numops"""
+                    end
+                    return (x, ConvergenceInfo(1, r, β, numiter, numops))
+                end
+            end
+            if numiter >= maxiter
+                if alg.verbosity >= WARN_LEVEL
+                    @warn """$name linsolve stopped without converging after $numiter iterations:
                     * norm of residual = $(normres2string(β))
                     * number of operations = $numops"""
                 end
-                return (x, ConvergenceInfo(1, r, β, numiter, numops))
+                return (x, ConvergenceInfo(0, r, β, numiter, numops))
             end
-        end
-        if numiter >= maxiter
-            if alg.verbosity >= WARN_LEVEL
-                @warn """$name linsolve stopped without converging after $numiter iterations:
-                * norm of residual = $(normres2string(β))
-                * number of operations = $numops"""
+            if alg.verbosity >= EACHITERATION_LEVEL
+                @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
             end
-            return (x, ConvergenceInfo(0, r, β, numiter, numops))
-        end
-        if alg.verbosity >= EACHITERATION_LEVEL
-            @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
-        end
 
-        if kept == 0
-            # Restart Arnoldi factorization with new r
-            iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
-            fact = initialize!(iter, fact; verbosity = SILENT_LEVEL)
-            numops += 1 # initialize! applies operator once
-            y[1] = β
-            y[2] = zero(T)
+            if kept == 0
+                # Restart Arnoldi factorization with new r
+                iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
+                fact = initialize!(iter, fact; verbosity = SILENT_LEVEL)
+                numops += 1 # initialize! applies operator once
+                y[1] = β
+                y[2] = zero(T)
+            end
         end
+    finally
+        _release_fact!(fact, x, r, x₀, b)
     end
-    return
+    error("unreachable")
 end
 
 # Copy column k of α₀ + α₁ * H into R and apply the previous Givens rotations

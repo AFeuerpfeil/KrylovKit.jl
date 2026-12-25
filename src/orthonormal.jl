@@ -57,7 +57,7 @@ Default fallback pops elements from the end until `length(b) <= k`.
 """
 function truncate!(b::Basis, k::Int)
     while length(b) > k
-        pop!(b)
+        release!(pop!(b))
     end
     return b
 end
@@ -103,7 +103,7 @@ such as `StridedBasis` to shift columns in place without allocating an owned cop
 Default fallback discards the return value of `popfirst!(b)`.
 """
 function _dropfirst!(b::Basis)
-    popfirst!(b)
+    release!(popfirst!(b))
     return b
 end
 
@@ -138,6 +138,35 @@ function _use_multithreaded_array_kernel(b::Basis, y)
 end
 _use_multithreaded_array_kernel(::Type{<:Basis}, ::Type) = false
 
+@inline _contains_id(x, ::Tuple{}) = false
+@inline _contains_id(x, t::Tuple) = x === first(t) || _contains_id(x, Base.tail(t))
+
+@inline function _vec_contains_ref(vs::AbstractVector, x)
+    @inbounds for vi in vs
+        vi === x && return true
+    end
+    return false
+end
+
+_basis_contains_ref(b::OrthonormalBasis, x) = _vec_contains_ref(b.basis, x)
+_basis_contains_ref(::Basis, _) = false
+
+@inline function _replace_slot!(b::OrthonormalBasis, i::Int, v)
+    old = b.basis[i]
+    b.basis[i] = v
+    old !== v && release!(old)
+    return b
+end
+@inline function _replace_slot!(b::Basis, i::Int, v)
+    b[i] = v
+    return b
+end
+
+@inline function _release_if_unaliased!(x, keeps...)
+    _contains_id(x, keeps) || release!(x)
+    return nothing
+end
+
 # Note: Base.push!(::Basis{T}, ::Block{T}) is defined in factorizations/blocklanczos.jl
 # because `Block` is not yet defined at this include position.
 
@@ -160,8 +189,22 @@ Base.sizehint!(b::OrthonormalBasis, k::Int) = (sizehint!(b.basis, k); return b)
 Base.resize!(b::OrthonormalBasis, k::Int) = (resize!(b.basis, k); return b)
 
 function truncate!(b::OrthonormalBasis, k::Int)
-    length(b) > k && resize!(b.basis, k)
+    len = length(b)
+    if len > k
+        @inbounds for i in (k + 1):len
+            release!(b.basis[i])
+        end
+        resize!(b.basis, k)
+    end
     return b
+end
+
+function release_basis!(b::OrthonormalBasis)
+    @inbounds for i in eachindex(b.basis)
+        release!(b.basis[i])
+    end
+    empty!(b.basis)
+    return nothing
 end
 
 """
@@ -436,7 +479,7 @@ function basistransform!(b::Basis{T}, U::AbstractMatrix) where {T} # U should be
             end
         end
         for j in 1:n
-            b[j] = b2[j]
+            _replace_slot!(b, j, b2[j])
         end
     end
     return b

@@ -1057,3 +1057,32 @@ Behaviour notes for users and downstream basis implementers:
   external callers must not retain it (now scaled in place and aliased to `V[k]` on
   `OrthonormalBasis`).
 - `GKLIterator` docstring: `maxdim ≥ 1 + number of expand! steps`.
+
+### Eager-release hooks (`KrylovKit.release!` and `KrylovKit.release_basis!`)
+
+To reclaim dead Krylov workspace memory eagerly on GPU (without waiting for host-driven
+Julia GC), `KrylovKit` defines two public, unexported hooks (matching `Basis`,
+`OrthonormalBasis`, `StridedBasis`, `allocate_basis`, `flatstorage`, etc.):
+
+- **`KrylovKit.release!(x) -> nothing`**: defaults to a zero-cost no-op. Called **only** on
+  KrylovKit-allocated (or fresh `apply`/`scale`/`add`/`zerovector` output) vectors that are
+  provably dead (e.g., dropped on `truncate!`/`pop!`/`_dropfirst!`/`basistransform!`
+  replacement in `OrthonormalBasis`, overwritten temporaries in `GMRES`/`CG`/`BiCGStab`/
+  `expintegrator`, and replaced residual vectors in `Arnoldi`/`Lanczos`/`GKL`).
+  - **Never** called on user inputs (`x₀`, `b`, `u`, `v₀`, `w₀`), returned solutions, vectors
+    captured in `ConvergenceInfo`, or live basis slots.
+  - `KrylovKit.release!(v::InnerProductVec)` forwards to `release!(v.vec)`.
+  - Overloads (e.g. in `TensorKitKrylovKitExt`) **must** guard against shared/offset views
+    (such as `StridedBasis` column views or aliased slices).
+- **`KrylovKit.release_basis!(b::Basis) -> nothing`**: defaults to a no-op on generic
+  `Basis`, allowing custom basis types (e.g. `HostStagedBasis`, `MmapBasis`) to overload
+  `KrylovKit.release_basis!(b::MyBasis)` to free pinned host buffers, mmap handles, or
+  device staging rings immediately on solver return inside `try ... finally`.
+  - `release_basis!(b::OrthonormalBasis)`: calls `release!` on each element and empties
+    `b.basis`.
+  - `release_basis!(b::StridedBasis)`: calls `release!` on `b.data` and lazy scratch
+    buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`), clears all references (`hUbuf` included) and
+    `colvecs`, and resets `b.k = 0`. Never releases `b.proto` or `b.weights`.
+- **Single-column Givens scratch on device `StridedBasis`**: `rmul!(b::StridedBasis, G::Givens)`
+  reuses the length-`n` `wbuf` scratch vector instead of allocating the full `(n, maxdim)`
+  `buf` matrix during `GMRES` restarts.

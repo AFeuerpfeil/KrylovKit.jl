@@ -41,6 +41,17 @@ copy_factorization(state::LanczosFactorization) = LanczosFactorization(
     state.k, copy_basis(state.V), copy(state.αs), copy(state.βs), deepcopy(state.r)
 )
 
+function _release_fact!(state::LanczosFactorization, keep...)
+    V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(V, old_r)
+    release_basis!(V)
+    if !r_aliased && !_contains_id(old_r, keep)
+        release!(old_r)
+    end
+    return nothing
+end
+
 Base.length(F::LanczosFactorization) = F.k
 Base.sizehint!(F::LanczosFactorization, n) = begin
     sizehint!(F.V, n)
@@ -228,8 +239,10 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
     v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
     if typeof(Ax₀) != typeof(v)
         r = add!!(zerovector(v), Ax₀, 1 / β₀)
+        _release_if_unaliased!(Ax₀, x₀, v, r)
     else
         r = scale!!(Ax₀, 1 / β₀)
+        _release_if_unaliased!(Ax₀, x₀, v, r)
     end
     βold = norm(r)
     r = add!!(r, v, -α) # should we use real(α) here?
@@ -252,6 +265,7 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, zero(β), β)
     V = allocate_basis(iter.basis, v, iter.keepvecs ? iter.maxdim : 2)
     push!(V, v)
+    V isa StridedBasis && v !== x₀ && release!(v)
     αs = [real(α)]
     βs = [β]
     if verbosity > EACHITERATION_LEVEL
@@ -265,6 +279,8 @@ function initialize!(
     )
     x₀ = iter.x₀
     V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(V, old_r)
     truncate!(V, 1)
     αs = empty!(state.αs)
     βs = empty!(state.βs)
@@ -279,6 +295,9 @@ function initialize!(
     push!(αs, real(α))
     push!(βs, β)
     state.r = r
+    if !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
+        release!(old_r)
+    end
     if verbosity > EACHITERATION_LEVEL
         @info "Lanczos initiation at dimension 1: subspace normres = $(normres2string(β))"
     end
@@ -292,7 +311,7 @@ function expand!(
     V = state.V
     r = state.r
     pushscaled!!(V, r, 1 / βold)
-    r, α, β = lanczosrecurrence(iter.operator, V, βold, iter.orth)
+    r_new, α, β = lanczosrecurrence(iter.operator, V, βold, iter.orth)
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, βold, β)
 
     αs = push!(state.αs, real(α))
@@ -301,7 +320,10 @@ function expand!(
     !iter.keepvecs && _dropfirst!(state.V) # remove oldest V if not keepvecs
 
     state.k += 1
-    state.r = r
+    state.r = r_new
+    if r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
+        release!(r)
+    end
     if verbosity > EACHITERATION_LEVEL
         @info "Lanczos expansion to dimension $(state.k): subspace normres = $(normres2string(β))"
     end
@@ -312,6 +334,8 @@ function shrink!(state::LanczosFactorization, k; verbosity::Int = KrylovDefaults
         error("we cannot shrink LanczosFactorization without keeping Lanczos vectors")
     length(state) <= k && return state
     V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(V, old_r)
     truncate!(V, k + 1)
     r = pop!(V)
     resize!(state.αs, k)
@@ -321,7 +345,12 @@ function shrink!(state::LanczosFactorization, k; verbosity::Int = KrylovDefaults
     if verbosity > EACHITERATION_LEVEL
         @info "Lanczos reduction to dimension $k: subspace normres = $(normres2string(β))"
     end
-    state.r = scale!!(r, β)
+    r_new = scale!!(r, β)
+    state.r = r_new
+    _release_if_unaliased!(r, r_new)
+    if !r_aliased && old_r !== r && old_r !== r_new && !_basis_contains_ref(V, old_r)
+        release!(old_r)
+    end
     return state
 end
 

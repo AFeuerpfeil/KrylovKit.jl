@@ -47,6 +47,17 @@ function KrylovKit.flatalloc(proto::CuArray{S}, maxdim::Int) where {S <: Number}
     return CuMatrix{S}(undef, length(proto), maxdim)
 end
 
+function _free_owned_cuarray!(x::CuArray)
+    # Column 1 of a StridedBasis matrix also has `x.offset == 0` while sharing `x.data`
+    # (`DataRef`) with the parent matrix! Only free when `x` spans the full backing buffer
+    # (note: CUDA.unsafe_free! drops one DataRef refcount; checking `sizeof(x) == x.maxsize`
+    # avoids prematurely decrementing a derived column-1 view's refcount).
+    if x.offset == 0 && sizeof(x) == x.maxsize
+        CUDA.unsafe_free!(x)
+    end
+    return nothing
+end
+
 """
     release_scratch!(b::KrylovKit.StridedBasis)
 
@@ -61,12 +72,29 @@ ext !== nothing && ext.release_scratch!(b)
 ```
 """
 function release_scratch!(b::KrylovKit.StridedBasis)
+    b.wbuf isa CuArray && _free_owned_cuarray!(b.wbuf)
+    b.buf isa CuArray && _free_owned_cuarray!(b.buf)
+    b.dhbuf isa CuArray && _free_owned_cuarray!(b.dhbuf)
+    b.dUbuf isa CuArray && _free_owned_cuarray!(b.dUbuf)
     b.wbuf = nothing
     b.buf = nothing
     b.dhbuf = nothing
     b.dUbuf = nothing
     b.hUbuf = nothing
     return b
+end
+
+function KrylovKit.release!(x::CuArray)
+    _free_owned_cuarray!(x)
+    return nothing
+end
+
+function KrylovKit.release_basis!(b::KrylovKit.StridedBasis{<:Any, <:Any, <:CuMatrix})
+    release_scratch!(b)
+    _free_owned_cuarray!(b.data)
+    empty!(b.colvecs)
+    b.k = 0
+    return nothing
 end
 
 end # module KrylovKitCUDAExt

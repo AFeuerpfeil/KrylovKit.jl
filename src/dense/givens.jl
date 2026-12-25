@@ -26,7 +26,8 @@ function _rmul!(b::Basis, G::Givens)
     q1, q2 = b[G.i1], b[G.i2]
     q1′ = add(q1, q2, -conj(G.s), G.c)
     q2′ = add!!(q2, q1, G.s, G.c)
-    b[G.i1], b[G.i2] = q1′, q2′
+    _replace_slot!(b, G.i1, q1′)
+    _replace_slot!(b, G.i2, q2′)
     return b
 end
 

@@ -146,11 +146,20 @@ end
         unproject!!(yd, b, view(M_row, 2, :), one(T), zero(T))
         @test Array(yd) ≈ Array(b.data[:, 1:k]) * view(M_row, 2, :) atol = 1.0f-4
 
-        # Givens rmul!
+        # Givens rmul! must use length-n wbuf and NOT allocate full (n, maxdim) buf
         cg = real(T)(0.6)
         sg = T <: Complex ? T(0.48 + 0.64im) : T(0.8)
         G = LinearAlgebra.Givens{T}(1, 3, cg, sg)
         b_ref = [Array(b[j]) for j in 1:4]
+        bg = allocate_basis(StridedBasisSpec(), CUDA.zeros(T, m), 8)
+        for j in 1:4
+            push!(bg, CuArray(b_ref[j]))
+        end
+        @test bg.buf === nothing && bg.wbuf === nothing
+        rmul!(bg, G)
+        @test bg.wbuf !== nothing && bg.buf === nothing
+        @test Array(bg[1]) ≈ cg * b_ref[1] - conj(sg) * b_ref[3] atol = 1.0f-4
+        @test Array(bg[3]) ≈ sg * b_ref[1] + cg * b_ref[3] atol = 1.0f-4
         rmul!(b, G)
         @test Array(b[1]) ≈ cg * b_ref[1] - conj(sg) * b_ref[3] atol = 1.0f-4
         @test Array(b[3]) ≈ sg * b_ref[1] + cg * b_ref[3] atol = 1.0f-4

@@ -48,147 +48,191 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
         @info "Golub-Ye iteration $numiter, step $K: normres = $(normres2string(β))"
     end
     howmany′ = howmany
-    while true
-        β = norm(r)
-        if β <= tol && K < howmany′
-            if alg.verbosity >= WARN_LEVEL
-                _warn_invariant_subspace(K, tol, howmany)
-            end
-            howmany′ = K
-        end
-        if K == krylovdim - converged || β <= tol # process
-            if numiter > 1
-                # add vold - v, or thus just vold as v is first vector in subspace
-                v, = orthonormalize!!(vold, V, alg.orth)
-                av, bv = genapply(f, v)
-                numops += 1
-                av = add!!(av, bv, -ρ)
-                project!!(view(HHA, 1:K, K + 1), V, av)
-                @inbounds for i in 1:K
-                    HHA[K + 1, i] = conj(HHA[i, K + 1])
+    return try
+        while true
+            β = norm(r)
+            if β <= tol && K < howmany′
+                if alg.verbosity >= WARN_LEVEL
+                    _warn_invariant_subspace(K, tol, howmany)
                 end
-                K += 1
-                HHA[K, K] = checkhermitian(inner(v, av))
-                push!(V, v)
-                push!(BV, bv)
+                howmany′ = K
             end
-            for i in 1:converged
-                # add converged vectors
-                v, = orthonormalize(vectors[i], V, alg.orth)
-                av, bv = genapply(f, v)
-                numops += 1
-                av = add!!(av, bv, -ρ)
-                project!!(view(HHA, 1:K, K + 1), V, av)
-                @inbounds for j in 1:K
-                    HHA[K + 1, j] = conj(HHA[j, K + 1])
+            if K == krylovdim - converged || β <= tol # process
+                if numiter > 1
+                    # add vold - v, or thus just vold as v is first vector in subspace
+                    v, = orthonormalize!!(vold, V, alg.orth)
+                    av, bv = genapply(f, v)
+                    numops += 1
+                    av = add!!(av, bv, -ρ)
+                    project!!(view(HHA, 1:K, K + 1), V, av)
+                    @inbounds for i in 1:K
+                        HHA[K + 1, i] = conj(HHA[i, K + 1])
+                    end
+                    K += 1
+                    HHA[K, K] = checkhermitian(inner(v, av))
+                    _release_if_unaliased!(av, v, bv, x₀)
+                    push!(V, v)
+                    push!(BV, bv)
                 end
-                K += 1
-                HHA[K, K] = checkhermitian(inner(v, av))
-                push!(V, v)
-                push!(BV, bv)
-            end
-
-            # Process
-            HA = view(HHA, 1:K, 1:K)
-            HB = view(HHB, 1:K, 1:K)
-            buildHB!(HB, V, BV)
-            HA .+= ρ .* HB
-
-            D, Z = geneigh!(HA, HB)
-            by, rev = eigsort(which)
-            p = sortperm(D; by, rev)
-            xold = V[1]
-
-            converged = 0
-            resize!(values, 0)
-            resize!(vectors, 0)
-            resize!(residuals, 0)
-            resize!(normresiduals, 0)
-            for k in 1:K
-                z = view(Z, :, p[k])
-                v = unproject!!(zerovector(vold), V, z)
-                av, bv = genapply(f, v)
-                numops += 1
-                ρ = checkhermitian(inner(v, av)) / checkposdef(inner(v, bv))
-                r = add!!(av, bv, -ρ)
-                β = norm(r)
-
-                if β < tol * norm(z)
-                    converged += 1
-                elseif numiter < maxiter
-                    break # in last iteration, keep adding nonconverged vectors up to howmany
+                for i in 1:converged
+                    # add converged vectors
+                    v, = orthonormalize(vectors[i], V, alg.orth)
+                    av, bv = genapply(f, v)
+                    numops += 1
+                    av = add!!(av, bv, -ρ)
+                    project!!(view(HHA, 1:K, K + 1), V, av)
+                    @inbounds for j in 1:K
+                        HHA[K + 1, j] = conj(HHA[j, K + 1])
+                    end
+                    K += 1
+                    HHA[K, K] = checkhermitian(inner(v, av))
+                    _release_if_unaliased!(av, v, bv, x₀)
+                    push!(V, v)
+                    push!(BV, bv)
                 end
-                push!(values, ρ)
-                push!(vectors, v)
-                push!(residuals, r)
-                push!(normresiduals, β)
-                if (k == howmany′ && numiter == maxiter)
+
+                # Process
+                HA = view(HHA, 1:K, 1:K)
+                HB = view(HHB, 1:K, 1:K)
+                buildHB!(HB, V, BV)
+                HA .+= ρ .* HB
+
+                D, Z = geneigh!(HA, HB)
+                by, rev = eigsort(which)
+                p = sortperm(D; by, rev)
+                xold = V[1]
+
+                converged = 0
+                resize!(values, 0)
+                resize!(vectors, 0)
+                resize!(residuals, 0)
+                resize!(normresiduals, 0)
+                for k in 1:K
+                    z = view(Z, :, p[k])
+                    v = unproject!!(zerovector(vold), V, z)
+                    av, bv = genapply(f, v)
+                    numops += 1
+                    ρ = checkhermitian(inner(v, av)) / checkposdef(inner(v, bv))
+                    r = add!!(av, bv, -ρ)
+                    β = norm(r)
+
+                    if β < tol * norm(z)
+                        converged += 1
+                    elseif numiter < maxiter
+                        break # in last iteration, keep adding nonconverged vectors up to howmany
+                    end
+                    push!(values, ρ)
+                    push!(vectors, v)
+                    push!(residuals, r)
+                    push!(normresiduals, β)
+                    if (k == howmany′ && numiter == maxiter)
+                        break
+                    end
+                end
+                if converged >= howmany′
+                    howmany′ = converged
                     break
                 end
+                if alg.verbosity >= EACHITERATION_LEVEL
+                    @info "Golub-Ye geneigsolve in iter $numiter: $converged values converged, normres = $(normres2string(normresiduals))"
+                end
             end
-            if converged >= howmany′
-                howmany′ = converged
-                break
-            end
-            if alg.verbosity >= EACHITERATION_LEVEL
-                @info "Golub-Ye geneigsolve in iter $numiter: $converged values converged, normres = $(normres2string(normresiduals))"
+
+            if K < krylovdim - converged
+                # expand
+                v = scale!!(r, 1 / β)
+                push!(V, v)
+                HHA[K + 1, K] = β
+                HHA[K, K + 1] = β
+                βold = β
+                r, α, β, bv = golubyerecurrence(f, ρ, V, βold, alg.orth)
+                numops += 1
+                K += 1
+                n = hypot(α, β, βold)
+                HHA[K, K] = checkhermitian(α, n)
+                push!(BV, bv)
+
+                if alg.verbosity >= EACHITERATION_LEVEL + 1
+                    @info "Golub-Ye iteration $numiter, step $K: normres = $(normres2string(β))"
+                end
+            else # restart
+                numiter == maxiter && break
+                if V isa OrthonormalBasis
+                    for vi in V.basis
+                        if vi !== xold && vi !== vold && vi !== v && vi !== r && vi !== x₀ &&
+                                !_vec_contains_ref(vectors, vi) && !_vec_contains_ref(residuals, vi)
+                            release!(vi)
+                        end
+                    end
+                    empty!(V.basis)
+                else
+                    empty!(V)
+                end
+                for i in eachindex(BV)
+                    bvi = BV[i]
+                    if bvi !== xold && bvi !== vold && bvi !== bv && bvi !== v && bvi !== r &&
+                            bvi !== x₀ && !_vec_contains_ref(vectors, bvi) && !_vec_contains_ref(residuals, bvi)
+                        release!(bvi)
+                    end
+                end
+                resize!(BV, 0)
+                fill!(HHA, zero(T))
+                fill!(HHB, zero(T))
+                K = 1
+
+                invβ = 1 / norm(v)
+                v = scale!!(v, invβ)
+                bv = scale!!(bv, invβ)
+                r = scale!!(r, invβ)
+                r, α = orthogonalize!!(r, v, alg.orth) # α should be zero, otherwise ρ was miscalculated
+                β = norm(r)
+                push!(V, v)
+                HHA[K, K] = real(α)
+                push!(BV, bv)
+                numiter += 1
+                if alg.verbosity >= EACHITERATION_LEVEL + 1
+                    @info "Golub-Ye iteration $numiter, step $K: normres = $(normres2string(β))"
+                end
             end
         end
+        if (converged < howmany′) && alg.verbosity >= WARN_LEVEL
+            @warn """Golub-Ye geneigsolve stopped without convergence after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        elseif alg.verbosity >= STARTSTOP_LEVEL
+            @info """Golub-Ye geneigsolve finished after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        end
 
-        if K < krylovdim - converged
-            # expand
-            v = scale!!(r, 1 / β)
-            push!(V, v)
-            HHA[K + 1, K] = β
-            HHA[K, K + 1] = β
-            βold = β
-            r, α, β, bv = golubyerecurrence(f, ρ, V, βold, alg.orth)
-            numops += 1
-            K += 1
-            n = hypot(α, β, βold)
-            HHA[K, K] = checkhermitian(α, n)
-            push!(BV, bv)
-
-            if alg.verbosity >= EACHITERATION_LEVEL + 1
-                @info "Golub-Ye iteration $numiter, step $K: normres = $(normres2string(β))"
+        return values, vectors,
+            ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
+    finally
+        # Keep only returned `vectors`/`residuals` and caller `x₀`.
+        # `V` and `BV` may alias `vectors`/`residuals` when returning from the `break` path,
+        # so release `V` only via `release_basis!(V)` if none of its entries alias returned data
+        # (for `OrthonormalBasis` check per-entry; for other bases `release_basis!` is always safe
+        # because returned `vectors`/`residuals` come from `unproject!!(zerovector(...), ...)` and
+        # `add!!(av, bv, -ρ)`).
+        if V isa OrthonormalBasis
+            for vi in V.basis
+                if vi !== x₀ && !_vec_contains_ref(vectors, vi) && !_vec_contains_ref(residuals, vi)
+                    release!(vi)
+                end
             end
-        else # restart
-            numiter == maxiter && break
-            resize!(V, 0)
-            resize!(BV, 0)
-            fill!(HHA, zero(T))
-            fill!(HHB, zero(T))
-            K = 1
-
-            invβ = 1 / norm(v)
-            v = scale!!(v, invβ)
-            bv = scale!!(bv, invβ)
-            r = scale!!(r, invβ)
-            r, α = orthogonalize!!(r, v, alg.orth) # α should be zero, otherwise ρ was miscalculated
-            β = norm(r)
-            push!(V, v)
-            HHA[K, K] = real(α)
-            push!(BV, bv)
-            numiter += 1
-            if alg.verbosity >= EACHITERATION_LEVEL + 1
-                @info "Golub-Ye iteration $numiter, step $K: normres = $(normres2string(β))"
+            empty!(V.basis)
+        else
+            release_basis!(V)
+        end
+        for bvi in BV
+            if bvi !== x₀ && !_vec_contains_ref(vectors, bvi) && !_vec_contains_ref(residuals, bvi)
+                release!(bvi)
             end
         end
+        empty!(BV)
     end
-    if (converged < howmany′) && alg.verbosity >= WARN_LEVEL
-        @warn """Golub-Ye geneigsolve stopped without convergence after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
-    elseif alg.verbosity >= STARTSTOP_LEVEL
-        @info """Golub-Ye geneigsolve finished after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
-    end
-
-    return values, vectors,
-        ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
 end
 
 function golubyerecurrence(f, ρ, V::Basis, β, orth::ClassicalGramSchmidt)

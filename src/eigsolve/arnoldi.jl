@@ -109,72 +109,80 @@ restarts where a part of the current Krylov subspace is kept.
 """
 function schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
     T, U, fact, converged, numiter, numops = _schursolve(A, x₀, howmany, which, alg)
-    howmany′ = min(howmany, size(T, 1))
-    if eltype(T) <: Real && howmany′ < length(fact) && T[howmany′ + 1, howmany′] != 0
-        howmany′ += 1
-    end
-    howmany′ = max(converged, howmany′)
-    TT = view(T, 1:howmany′, 1:howmany′)
-    values = schur2eigvals(TT)
+    return try
+        howmany′ = min(howmany, size(T, 1))
+        if eltype(T) <: Real && howmany′ < length(fact) && T[howmany′ + 1, howmany′] != 0
+            howmany′ += 1
+        end
+        howmany′ = max(converged, howmany′)
+        TT = view(T, 1:howmany′, 1:howmany′)
+        values = schur2eigvals(TT)
 
-    vectors = let B = basis(fact)
-        [B * u for u in cols(U, 1:howmany′)]
-    end
-    residuals = let r = residual(fact)
-        [scale(r, last(u)) for u in cols(U, 1:howmany′)]
-    end
-    normresiduals = [normres(fact) * abs(last(u)) for u in cols(U, 1:howmany′)]
+        vectors = let B = basis(fact)
+            [B * u for u in cols(U, 1:howmany′)]
+        end
+        residuals = let r = residual(fact)
+            [scale(r, last(u)) for u in cols(U, 1:howmany′)]
+        end
+        normresiduals = [normres(fact) * abs(last(u)) for u in cols(U, 1:howmany′)]
 
-    # `howmany′ = howmany + 1` keeps a 2x2 Schur block together, which `converged` never splits
-    if (converged < howmany′) && alg.verbosity >= WARN_LEVEL # all values are converged after an invariant subspace
-        @warn """Arnoldi schursolve stopped without convergence after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
-    elseif alg.verbosity >= STARTSTOP_LEVEL
-        @info """Arnoldi schursolve finished after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
+        # `howmany′ = howmany + 1` keeps a 2x2 Schur block together, which `converged` never splits
+        if (converged < howmany′) && alg.verbosity >= WARN_LEVEL # all values are converged after an invariant subspace
+            @warn """Arnoldi schursolve stopped without convergence after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        elseif alg.verbosity >= STARTSTOP_LEVEL
+            @info """Arnoldi schursolve finished after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        end
+        return TT, vectors, values,
+            ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
+    finally
+        _release_fact!(fact)
     end
-    return TT, vectors, values,
-        ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
 end
 
 function eigsolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi; alg_rrule = alg)
     T, U, fact, converged, numiter, numops = _schursolve(A, x₀, howmany, which, alg)
-    howmany′ = min(howmany, size(T, 1))
-    if eltype(T) <: Real && howmany′ < length(fact) && T[howmany′ + 1, howmany′] != 0
-        howmany′ += 1
-    end
-    howmany′ = max(converged, howmany′)
-    TT = view(T, 1:howmany′, 1:howmany′)
-    values = schur2eigvals(TT)
+    return try
+        howmany′ = min(howmany, size(T, 1))
+        if eltype(T) <: Real && howmany′ < length(fact) && T[howmany′ + 1, howmany′] != 0
+            howmany′ += 1
+        end
+        howmany′ = max(converged, howmany′)
+        TT = view(T, 1:howmany′, 1:howmany′)
+        values = schur2eigvals(TT)
 
-    # Compute eigenvectors
-    V = view(U, :, 1:howmany′) * schur2eigvecs(TT)
-    vectors = let B = basis(fact)
-        [B * v for v in cols(V)]
-    end
-    residuals = let r = residual(fact)
-        [scale(r, last(v)) for v in cols(V)]
-    end
-    normresiduals = [normres(fact) * abs(last(v)) for v in cols(V)]
+        # Compute eigenvectors
+        V = view(U, :, 1:howmany′) * schur2eigvecs(TT)
+        vectors = let B = basis(fact)
+            [B * v for v in cols(V)]
+        end
+        residuals = let r = residual(fact)
+            [scale(r, last(v)) for v in cols(V)]
+        end
+        normresiduals = [normres(fact) * abs(last(v)) for v in cols(V)]
 
-    # `howmany′ = howmany + 1` keeps a 2x2 Schur block together, which `converged` never splits
-    if (converged < howmany′) && alg.verbosity >= WARN_LEVEL # all values are converged after an invariant subspace
-        @warn """Arnoldi eigsolve stopped without convergence after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
-    elseif alg.verbosity >= STARTSTOP_LEVEL
-        @info """Arnoldi eigsolve finished after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
+        # `howmany′ = howmany + 1` keeps a 2x2 Schur block together, which `converged` never splits
+        if (converged < howmany′) && alg.verbosity >= WARN_LEVEL # all values are converged after an invariant subspace
+            @warn """Arnoldi eigsolve stopped without convergence after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        elseif alg.verbosity >= STARTSTOP_LEVEL
+            @info """Arnoldi eigsolve finished after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        end
+        return values, vectors,
+            ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
+    finally
+        _release_fact!(fact)
     end
-    return values, vectors,
-        ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
 end
 
 """
@@ -289,59 +297,63 @@ function realeigsolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi; alg_
     T, U, fact, converged, numiter, numops = _schursolve(
         A, RealVec(x₀), howmany, which, alg
     )
-    howmany′ = min(howmany, size(T, 1)) # invariant subspace smaller than `howmany`
-    i = 0
-    while i < howmany′
-        i += 1
-        if i < length(fact)
-            if abs(T[i + 1, i]) > alg.tol && alg.verbosity >= WARN_LEVEL
-                impart = sqrt(-T[i + 1, i] * T[i, i + 1])
-                warnmsg = "2 x 2 Schur block at position $i and $(i + 1) detected, complex eigenvalues "
-                warnmsg *= "with imaginary part $impart will be ignored by setting T[i+1,i] = $(T[i + 1, i]) to zero."
-                @warn warnmsg
-            end
-            T[i + 1, i] = 0
-        end
-    end
-    while i < converged
-        i += 1
-        if i < length(fact)
-            if abs(T[i + 1, i]) <= alg.tol
+    return try
+        howmany′ = min(howmany, size(T, 1)) # invariant subspace smaller than `howmany`
+        i = 0
+        while i < howmany′
+            i += 1
+            if i < length(fact)
+                if abs(T[i + 1, i]) > alg.tol && alg.verbosity >= WARN_LEVEL
+                    impart = sqrt(-T[i + 1, i] * T[i, i + 1])
+                    warnmsg = "2 x 2 Schur block at position $i and $(i + 1) detected, complex eigenvalues "
+                    warnmsg *= "with imaginary part $impart will be ignored by setting T[i+1,i] = $(T[i + 1, i]) to zero."
+                    @warn warnmsg
+                end
                 T[i + 1, i] = 0
-            else
-                i -= 1
-                break
             end
         end
-    end
-    howmany′ = i
-    converged = min(converged, howmany′)
-    TT = view(T, 1:howmany′, 1:howmany′)
-    values = diag(TT)
+        while i < converged
+            i += 1
+            if i < length(fact)
+                if abs(T[i + 1, i]) <= alg.tol
+                    T[i + 1, i] = 0
+                else
+                    i -= 1
+                    break
+                end
+            end
+        end
+        howmany′ = i
+        converged = min(converged, howmany′)
+        TT = view(T, 1:howmany′, 1:howmany′)
+        values = diag(TT)
 
-    # Compute eigenvectors
-    V = view(U, :, 1:howmany′) * schur2realeigvecs(TT)
-    vectors = let B = basis(fact)
-        [(B * v)[] for v in cols(V)]
-    end
-    residuals = let r = residual(fact)[]
-        [scale(r, last(v)) for v in cols(V)]
-    end
-    normresiduals = [normres(fact) * abs(last(v)) for v in cols(V)]
+        # Compute eigenvectors
+        V = view(U, :, 1:howmany′) * schur2realeigvecs(TT)
+        vectors = let B = basis(fact)
+            [(B * v)[] for v in cols(V)]
+        end
+        residuals = let r = residual(fact)[]
+            [scale(r, last(v)) for v in cols(V)]
+        end
+        normresiduals = [normres(fact) * abs(last(v)) for v in cols(V)]
 
-    if (converged < howmany′) && alg.verbosity >= WARN_LEVEL
-        @warn """Arnoldi realeigsolve stopped without convergence after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
-    elseif alg.verbosity >= STARTSTOP_LEVEL
-        @info """Arnoldi realeigsolve finished after $numiter iterations:
-        * $converged eigenvalues converged
-        * norm of residuals = $(normres2string(normresiduals))
-        * number of operations = $numops"""
+        if (converged < howmany′) && alg.verbosity >= WARN_LEVEL
+            @warn """Arnoldi realeigsolve stopped without convergence after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        elseif alg.verbosity >= STARTSTOP_LEVEL
+            @info """Arnoldi realeigsolve finished after $numiter iterations:
+            * $converged eigenvalues converged
+            * norm of residuals = $(normres2string(normresiduals))
+            * number of operations = $numops"""
+        end
+        return values, vectors,
+            ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
+    finally
+        _release_fact!(fact)
     end
-    return values, vectors,
-        ConvergenceInfo(converged, residuals, normresiduals, numiter, numops)
 end
 
 function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
@@ -369,7 +381,9 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
     K = length(fact) # == 1
     converged = 0
     local T, U, f
-    while true
+    ok = false
+    try
+        while true
         β = normres(fact)
         K = length(fact)
 
@@ -436,11 +450,18 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
             # Update the basis
             B = basis(fact)
             basistransform!(B, view(U, :, 1:keep))
-            B[keep + 1] = scale!!(residual(fact), 1 / β)
+            r = residual(fact)
+            r_scaled = scale!!(r, 1 / β)
+            _replace_slot!(B, keep + 1, r_scaled)
+            _release_if_unaliased!(r, r_scaled, B[keep + 1])
             # Everything is set up to shrink Arnoldi factorization
             fact = shrink!(fact, keep; verbosity = alg.verbosity)
             numiter += 1
         end
+        end
+        ok = true
+    finally
+        ok || _release_fact!(fact)
     end
     return T, U, fact, converged, numiter, numops
 end

@@ -692,6 +692,7 @@ function _generic_basistransform!(b::StridedBasis, U::AbstractMatrix)
     end
     for j in 1:n
         b[j] = b2[j]
+        release!(b2[j])
     end
     return b
 end
@@ -1027,14 +1028,32 @@ function LinearAlgebra.rmul!(b::StridedBasis, G::Givens)
     if !_is_device_matrix(b.data)
         _givens_cols_simd!(q1, q2, c, s)
     else
-        # Device-safe out-of-place fused update using lazy buf's first column (zero extra alloc).
-        tmp = view(_ensure_buf!(b), :, 1)
+        # Device-safe out-of-place fused update using length-n scratch `wbuf` (never allocates
+        # the full (n, maxdim) `buf` matrix just for a single column).
+        tmp = _ensure_wbuf!(b)
         cs = conj(s)
         @. tmp = c * q1 - cs * q2
         @. q2 = s * q1 + c * q2
         copyto!(q1, tmp)
     end
     return b
+end
+
+function release_basis!(b::StridedBasis)
+    # Release only solver-owned backing/scratch buffers, never `b.proto` or `b.weights`.
+    b.wbuf !== nothing && release!(b.wbuf)
+    b.buf !== nothing && release!(b.buf)
+    b.dhbuf !== nothing && release!(b.dhbuf)
+    b.dUbuf !== nothing && release!(b.dUbuf)
+    release!(b.data)
+    b.wbuf = nothing
+    b.buf = nothing
+    b.dhbuf = nothing
+    b.dUbuf = nothing
+    b.hUbuf = nothing
+    empty!(b.colvecs)
+    b.k = 0
+    return nothing
 end
 
 function LinearAlgebra.rmul!(b::StridedBasis, H::Householder)
