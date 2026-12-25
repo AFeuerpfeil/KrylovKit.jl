@@ -657,6 +657,17 @@ end
             _assert_safety((b, x0), (sol, inf.residual))
         end
 
+        # 4b. BiCGStab with identity operator (v === p and t === s)
+        for op_id in (identity, v -> v), tol in (0.0, 1.0e-12)
+            _cv_reset!()
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            sol, inf = linsolve(op_id, b, x0, BiCGStab(; maxiter = 5, tol = tol, verbosity = SILENT_LEVEL))
+            tol > 0 && @test sol.data ≈ x0_raw atol = 1.0e-10
+            _assert_safety((b, x0), (sol, inf.residual))
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        end
+
         # 5. Out-of-place scale!!/add!! across solvers
         for fn in (
             () -> (x = _csv_new(copy(x0_raw)); (_, vs, inf) = eigsolve(f_csv(A_sym), x, 2, :SR, Lanczos(; krylovdim = 6, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL)); ((x,), (vs, inf.residual))),

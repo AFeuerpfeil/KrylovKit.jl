@@ -89,10 +89,13 @@ _is_device_vector(fp) == _is_device_vector(fx)`.
 function flatcompatible(proto, x)
     fp = flatstorage(proto)
     fx = flatstorage(x)
-    return fp !== nothing && fx !== nothing &&
+    ok = fp !== nothing && fx !== nothing &&
         length(fp) == length(fx) &&
         eltype(fp) === eltype(fx) &&
         _is_device_vector(fp) == _is_device_vector(fx)
+    _release_derived!(x, fx)
+    _release_derived!(proto, fp)
+    return ok
 end
 
 """
@@ -223,6 +226,11 @@ such as `TensorKitKrylovKitExt` for wrapped `CuTensorMap` views).
 """
 @inline _release_colview!(cv) = nothing
 
+@inline function _release_derived!(parent, child)
+    child !== parent && _release_colview!(child)
+    return nothing
+end
+
 function _build_colvecs(data::M, proto::P, maxdim::Int) where {S <: Number, M <: AbstractMatrix{S}, P}
     n = size(data, 1)
     T = typeof(proto)
@@ -230,7 +238,7 @@ function _build_colvecs(data::M, proto::P, maxdim::Int) where {S <: Number, M <:
     @inbounds for j in 1:maxdim
         col = _column_view(data, j, n)
         cv = wrapflat(proto, col)
-        col !== cv && _release_colview!(col)
+        _release_derived!(cv, col)
         colvecs[j] = cv
     end
     return colvecs
@@ -246,7 +254,9 @@ end
 function _copy_owned(proto::P, col::AbstractVector) where {P}
     colcopy = similar(col)
     copyto!(colcopy, col)
-    return wrapflat(proto, colcopy)
+    out = wrapflat(proto, colcopy)
+    _release_derived!(out, colcopy)
+    return out
 end
 
 # ==============================================================================
@@ -483,7 +493,11 @@ function copy_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, M, P, W, 
         fill!(newdata, zero(S))
     end
     if b.k > 0
-        copyto!(view(newdata, :, 1:b.k), view(b.data, :, 1:b.k))
+        dst = view(newdata, :, 1:b.k)
+        src = view(b.data, :, 1:b.k)
+        copyto!(dst, src)
+        _release_derived!(b.data, src)
+        _release_derived!(newdata, dst)
     end
     newcolvecs = _build_colvecs(newdata, b.proto, b.maxdim)
     newhbuf = similar(b.hbuf)
@@ -500,7 +514,11 @@ function Base.deepcopy_internal(b::StridedBasis{T, S, M, P, W, H, B}, stackdict:
         fill!(newdata, zero(S))
     end
     if b.k > 0
-        copyto!(view(newdata, :, 1:b.k), view(b.data, :, 1:b.k))
+        dst = view(newdata, :, 1:b.k)
+        src = view(b.data, :, 1:b.k)
+        copyto!(dst, src)
+        _release_derived!(b.data, src)
+        _release_derived!(newdata, dst)
     end
     newcolvecs = _build_colvecs(newdata, b.proto, b.maxdim)
     newhbuf = similar(b.hbuf)
@@ -535,7 +553,11 @@ end
 function Base.setindex!(b::StridedBasis, v, i::Integer)
     @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_compatible(b, v)
-    copyto!(view(b.data, :, i), flatstorage(v))
+    dst = view(b.data, :, i)
+    fv = flatstorage(v)
+    copyto!(dst, fv)
+    _release_derived!(v, fv)
+    _release_derived!(b.data, dst)
     return b
 end
 
@@ -546,7 +568,11 @@ function Base.push!(b::StridedBasis, v)
         "Pass a larger `maxdim` keyword argument to the iterator (e.g. `maxdim >= number of expand! steps + 1`)."
     ))
     _check_compatible(b, v)
-    copyto!(view(b.data, :, knew), flatstorage(v))
+    dst = view(b.data, :, knew)
+    fv = flatstorage(v)
+    copyto!(dst, fv)
+    _release_derived!(v, fv)
+    _release_derived!(b.data, dst)
     b.k = knew
     return b
 end
@@ -561,7 +587,9 @@ end
 
 function Base.pop!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot pop! from an empty StridedBasis"))
-    out = _copy_owned(b.proto, view(b.data, :, b.k))
+    col = view(b.data, :, b.k)
+    out = _copy_owned(b.proto, col)
+    _release_derived!(b.data, col)
     b.k -= 1
     return out
 end
@@ -576,9 +604,15 @@ using a forward column-by-column loop (safe on CUDA where overlapping `copyto!` 
 """
 function Base.popfirst!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot popfirst! from an empty StridedBasis"))
-    out = _copy_owned(b.proto, view(b.data, :, 1))
+    col1 = view(b.data, :, 1)
+    out = _copy_owned(b.proto, col1)
+    _release_derived!(b.data, col1)
     for j in 1:(b.k - 1)
-        copyto!(view(b.data, :, j), view(b.data, :, j + 1))
+        dst = view(b.data, :, j)
+        src = view(b.data, :, j + 1)
+        copyto!(dst, src)
+        _release_derived!(b.data, src)
+        _release_derived!(b.data, dst)
     end
     b.k -= 1
     return out
@@ -587,7 +621,11 @@ end
 function _dropfirst!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot _dropfirst! from an empty StridedBasis"))
     for j in 1:(b.k - 1)
-        copyto!(view(b.data, :, j), view(b.data, :, j + 1))
+        dst = view(b.data, :, j)
+        src = view(b.data, :, j + 1)
+        copyto!(dst, src)
+        _release_derived!(b.data, src)
+        _release_derived!(b.data, dst)
     end
     b.k -= 1
     return b
@@ -617,7 +655,9 @@ function setscaled!(b::StridedBasis{<:Any, S}, i::Int, x, α::Number) where {S}
         src = flatstorage(x)
         a = convert(S, α)
         dst .= a .* src
+        _release_derived!(x, src)
     end
+    _release_derived!(b.data, dst)
     return b
 end
 
@@ -635,7 +675,9 @@ function pushscaled!(b::StridedBasis{<:Any, S}, r, α::Number) where {S}
         src = flatstorage(r)
         a = convert(S, α)
         dst .= a .* src
+        _release_derived!(r, src)
     end
+    _release_derived!(b.data, dst)
     b.k = knew
     return b
 end
@@ -865,15 +907,20 @@ function project!!(
         a = convert(S, α)
         βs = iszero(β) ? false : convert(S, β)
         if _is_device_matrix(b.data) && !_is_device_vector(y)
-            dy = view(_ensure_dhbuf!(b), 1:nr)
+            dh = _ensure_dhbuf!(b)
+            dy = view(dh, 1:nr)
             iszero(β) || _copy_host_to_dev!(dy, y, b.hbuf)
             mul!(dy, Vr', xw, a, βs)
             _copy_dev_to_host!(y, dy, b.hbuf)
+            _release_derived!(dh, dy)
         else
             mul!(y, Vr', xw, a, βs)
         end
+        _release_derived!(b.data, Vr)
+        _release_derived!(x, fx)
         return y
     end
+    _release_derived!(x, fx)
     return _generic_project!!(y, b, x, α, β, r)
 end
 
@@ -893,12 +940,16 @@ function unproject!!(
         a = convert(S, α)
         βs = iszero(β) ? false : convert(S, β)
         if _is_device_matrix(b.data) && !_is_device_vector(x)
-            dx = view(_ensure_dhbuf!(b), 1:nr)
+            dh = _ensure_dhbuf!(b)
+            dx = view(dh, 1:nr)
             _copy_host_to_dev!(dx, x, b.hbuf)
             mul!(fy, Vr, dx, a, βs)
+            _release_derived!(dh, dx)
         else
             mul!(fy, Vr, x, a, βs)
         end
+        _release_derived!(b.data, Vr)
+        _release_derived!(y, fy)
         return y
     elseif S <: Real && fy !== nothing && eltype(fy) === Complex{S} &&
            eltype(x) === Complex{S} && length(fy) == size(b.data, 1) &&
@@ -907,8 +958,11 @@ function unproject!!(
         # Mixed-eltype real basis × complex coeffs (R-NUM3): split re/im via two real gemvs.
         Vr = view(b.data, :, r)
         _unproject_real_complex_cpu!(fy, Vr, x, α, β)
+        _release_derived!(b.data, Vr)
+        _release_derived!(y, fy)
         return y
     end
+    _release_derived!(y, fy)
     return _generic_unproject!!(y, b, x, α, β, r)
 end
 
@@ -940,18 +994,27 @@ end
         a = convert(S, α)
         if _is_device_matrix(b.data) && !_is_device_vector(x)
             βs = iszero(β) ? false : convert(S, β)
-            dx = view(_ensure_dhbuf!(b), 1:nr)
+            dh = _ensure_dhbuf!(b)
+            dx = view(dh, 1:nr)
             _copy_host_to_dev!(dx, x, b.hbuf)
-            mul!(Vr, reshape(fy, :, 1), dx', a, βs)
+            rfy = reshape(fy, :, 1)
+            mul!(Vr, rfy, dx', a, βs)
+            _release_derived!(fy, rfy)
+            _release_derived!(dh, dx)
         elseif S <: LinearAlgebra.BlasFloat && Vr isa StridedMatrix{S} &&
                 fy isa StridedVector{S} && x isa StridedVector{S}
             _rank1update_cpu!(Vr, fy, x, a, β)
         else
             βs = iszero(β) ? false : convert(S, β)
-            mul!(Vr, reshape(fy, :, 1), x', a, βs)
+            rfy = reshape(fy, :, 1)
+            mul!(Vr, rfy, x', a, βs)
+            _release_derived!(fy, rfy)
         end
+        _release_derived!(b.data, Vr)
+        _release_derived!(y, fy)
         return b
     end
+    _release_derived!(y, fy)
     return _generic_rank1update!(b, y, x, α, β, r)
 end
 
@@ -978,7 +1041,9 @@ function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
         Bdst = view(buf, :, 1:n)
         dUbuf = _ensure_dUbuf!(b)
         if _is_device_matrix(b.data)
-            Us = reshape(view(vec(dUbuf), 1:(m * n)), m, n)
+            vdU = vec(dUbuf)
+            vdUv = view(vdU, 1:(m * n))
+            Us = reshape(vdUv, m, n)
             if !_is_device_matrix(U)
                 _copy_host_mat_to_dev!(Us, U, _ensure_hUbuf!(b))
             else
@@ -987,31 +1052,49 @@ function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
                 Us .= U
             end
             mul!(Bdst, Vsrc, Us)
+            _release_derived!(vdUv, Us)
+            _release_derived!(vdU, vdUv)
+            _release_derived!(dUbuf, vdU)
         else
             Us = view(dUbuf, 1:m, 1:n)
             @inbounds for j in 1:n, i in 1:m
                 Us[i, j] = convert(S, U[i, j])
             end
             mul!(Bdst, Vsrc, Us)
+            _release_derived!(dUbuf, Us)
         end
-        copyto!(view(b.data, :, 1:n), Bdst)
+        Vdst = view(b.data, :, 1:n)
+        copyto!(Vdst, Bdst)
+        _release_derived!(b.data, Vdst)
+        _release_derived!(buf, Bdst)
+        _release_derived!(b.data, Vsrc)
         return b
     end
     buf = _ensure_buf!(b)
     Vsrc = view(b.data, :, 1:m)
     Bdst = view(buf, :, 1:n)
     if _is_device_matrix(b.data) && !_is_device_matrix(U)
-        dU = reshape(view(vec(_ensure_dUbuf!(b)), 1:(m * n)), m, n)
+        dUbuf = _ensure_dUbuf!(b)
+        vdU = vec(dUbuf)
+        vdUv = view(vdU, 1:(m * n))
+        dU = reshape(vdUv, m, n)
         if U isa Matrix{S}
             copyto!(dU, U)
         else
             _copy_host_mat_to_dev!(dU, U, _ensure_hUbuf!(b))
         end
         mul!(Bdst, Vsrc, dU)
+        _release_derived!(vdUv, dU)
+        _release_derived!(vdU, vdUv)
+        _release_derived!(dUbuf, vdU)
     else
         mul!(Bdst, Vsrc, U)
     end
-    copyto!(view(b.data, :, 1:n), Bdst)
+    Vdst = view(b.data, :, 1:n)
+    copyto!(Vdst, Bdst)
+    _release_derived!(b.data, Vdst)
+    _release_derived!(buf, Bdst)
+    _release_derived!(b.data, Vsrc)
     # b.k intentionally left equal to m (B-2).
     return b
 end
@@ -1051,6 +1134,8 @@ function LinearAlgebra.rmul!(b::StridedBasis, G::Givens)
         @. q2 = s * q1 + c * q2
         copyto!(q1, tmp)
     end
+    _release_derived!(b.data, q2)
+    _release_derived!(b.data, q1)
     return b
 end
 
@@ -1125,6 +1210,7 @@ function _mgs_pass!(
             else
                 axpy!(-s, qj, vflat)
             end
+            _release_derived!(b.data, qj)
             x[j] = accumulate ? x[j] + s : s
         end
     elseif !_is_device_matrix(b.data)
@@ -1133,6 +1219,7 @@ function _mgs_pass!(
             qj = view(b.data, :, j)
             s = _weighted_dot(qj, w, vflat)
             _axpy_col!(vflat, -s, qj)
+            _release_derived!(b.data, qj)
             x[j] = accumulate ? x[j] + s : s
         end
     else
@@ -1143,6 +1230,7 @@ function _mgs_pass!(
             wb .= w .* vflat
             s = dot(qj, wb)
             axpy!(-s, qj, vflat)
+            _release_derived!(b.data, qj)
             x[j] = accumulate ? x[j] + s : s
         end
     end
@@ -1162,14 +1250,16 @@ end
 function _weighted_norm(b::StridedBasis, v)
     fv = flatstorage(v)
     if b.weights === nothing
-        return norm(fv)
+        nr = norm(fv)
     elseif !_is_device_matrix(b.data)
-        return sqrt(max(zero(real(eltype(fv))), real(_weighted_dot(fv, b.weights, fv))))
+        nr = sqrt(max(zero(real(eltype(fv))), real(_weighted_dot(fv, b.weights, fv))))
     else
         wb = _ensure_wbuf!(b)
         wb .= b.weights .* fv
-        return sqrt(max(zero(real(eltype(fv))), real(dot(fv, wb))))
+        nr = sqrt(max(zero(real(eltype(fv))), real(dot(fv, wb))))
     end
+    _release_derived!(v, fv)
+    return nr
 end
 
 function orthogonalize!!(v::T, b::StridedBasis{T}, alg::Orthogonalizer) where {T}
@@ -1194,11 +1284,14 @@ function reorthogonalize!!(
     k = b.k
     length(x) == k || throw(DimensionMismatch())
     k == 0 && return (v, x)
-    if eltype(x) === S && !_is_device_vector(x) && flatstorage(v) !== nothing && flatcompatible(b.proto, v)
+    fv = flatstorage(v)
+    hasflat = fv !== nothing && flatcompatible(b.proto, v)
+    _release_derived!(v, fv)
+    if eltype(x) === S && !_is_device_vector(x) && hasflat
         s = view(b.hbuf, 1:k)
         v, s = _cgs_pass!(v, b, s)
         x .+= s
-    elseif eltype(x) === S && _is_device_vector(x) && flatstorage(v) !== nothing && flatcompatible(b.proto, v)
+    elseif eltype(x) === S && _is_device_vector(x) && hasflat
         # Same-device coefficient vector (rare): avoid host hbuf mismatch.
         s = similar(x)
         v, s = _cgs_pass!(v, b, s)
@@ -1223,13 +1316,15 @@ function orthogonalize!!(
         v::T, b::StridedBasis{T}, x::AbstractVector, alg::ClassicalGramSchmidtIR
     ) where {T}
     fv = flatstorage(v)
-    nold = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    hasflat = fv !== nothing && flatcompatible(b.proto, v)
+    _release_derived!(v, fv)
+    nold = hasflat ? _weighted_norm(b, v) : norm(v)
     (v, x) = orthogonalize!!(v, b, x, ClassicalGramSchmidt())
-    nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    nnew = hasflat ? _weighted_norm(b, v) : norm(v)
     while eps(one(nnew)) < nnew < alg.η * nold
         nold = nnew
         (v, x) = reorthogonalize!!(v, b, x, ClassicalGramSchmidt())
-        nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+        nnew = hasflat ? _weighted_norm(b, v) : norm(v)
     end
     return (v, x)
 end
@@ -1243,8 +1338,10 @@ function orthogonalize!!(
     fv = flatstorage(v)
     if eltype(x) === S && !_is_device_vector(x) && fv !== nothing && flatcompatible(b.proto, v)
         _mgs_pass!(fv, b, x, false)
+        _release_derived!(v, fv)
         return (v, x)
     end
+    _release_derived!(v, fv)
     for (i, q) in enumerate(b)
         s = inner(q, v)
         v = add!!(v, q, -s)
@@ -1262,8 +1359,10 @@ function reorthogonalize!!(
     fv = flatstorage(v)
     if eltype(x) === S && !_is_device_vector(x) && fv !== nothing && flatcompatible(b.proto, v)
         _mgs_pass!(fv, b, x, true)
+        _release_derived!(v, fv)
         return (v, x)
     end
+    _release_derived!(v, fv)
     for (i, q) in enumerate(b)
         s = inner(q, v)
         v = add!!(v, q, -s)
@@ -1283,13 +1382,15 @@ function orthogonalize!!(
         v::T, b::StridedBasis{T}, x::AbstractVector, alg::ModifiedGramSchmidtIR
     ) where {T}
     fv = flatstorage(v)
-    nold = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    hasflat = fv !== nothing && flatcompatible(b.proto, v)
+    _release_derived!(v, fv)
+    nold = hasflat ? _weighted_norm(b, v) : norm(v)
     (v, x) = orthogonalize!!(v, b, x, ModifiedGramSchmidt())
-    nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+    nnew = hasflat ? _weighted_norm(b, v) : norm(v)
     while eps(one(nnew)) < nnew < alg.η * nold
         nold = nnew
         (v, x) = reorthogonalize!!(v, b, x, ModifiedGramSchmidt())
-        nnew = (fv !== nothing && flatcompatible(b.proto, v)) ? _weighted_norm(b, v) : norm(v)
+        nnew = hasflat ? _weighted_norm(b, v) : norm(v)
     end
     return (v, x)
 end
@@ -1320,7 +1421,12 @@ function block_reorthogonalize!(R::Block{T}, V::StridedBasis{T, S}) where {T, S}
     n = size(V.data, 1)
     Rm = similar(V.data, S, n, p)
     @inbounds for j in 1:p
-        copyto!(view(Rm, :, j), flatstorage(R[j]))
+        rj = R[j]
+        frj = flatstorage(rj)
+        dst = view(Rm, :, j)
+        copyto!(dst, frj)
+        _release_derived!(Rm, dst)
+        _release_derived!(rj, frj)
     end
     Vk = view(V.data, :, 1:k)
     H = similar(V.data, S, k, p)
@@ -1332,9 +1438,18 @@ function block_reorthogonalize!(R::Block{T}, V::StridedBasis{T, S}) where {T, S}
         WRm .= V.weights .* Rm
         mul!(H, Vk', WRm)
         mul!(Rm, Vk, H, -one(S), one(S))
+        release!(WRm)
     end
+    _release_derived!(V.data, Vk)
+    release!(H)
     @inbounds for j in 1:p
-        copyto!(flatstorage(R[j]), view(Rm, :, j))
+        rj = R[j]
+        frj = flatstorage(rj)
+        src = view(Rm, :, j)
+        copyto!(frj, src)
+        _release_derived!(Rm, src)
+        _release_derived!(rj, frj)
     end
+    release!(Rm)
     return R
 end

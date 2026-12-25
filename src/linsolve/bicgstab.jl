@@ -145,7 +145,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             p = add!!(p, r, 1, β)
 
             v_new = apply(operator, p, α₀, α₁)
-            _release_if_unaliased!(v, (v_new, x, r, b, x₀, p, s, xhalf, r_shadow))
+            _release_if_unaliased!(v, (v_new, x, r, b, x₀, p, s, xhalf, r_shadow, t))
             v = v_new
             numops += 1
 
@@ -239,13 +239,13 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
         end
     finally
         _release_if_unaliased!(r_shadow, (ret_x, ret_r, b, x₀))
-        p !== nothing && _release_if_unaliased!(p, (ret_x, ret_r, b, x₀))
-        v !== nothing && _release_if_unaliased!(v, (ret_x, ret_r, b, x₀))
-        s !== nothing && _release_if_unaliased!(s, (ret_x, ret_r, b, x₀))
-        xhalf !== nothing && _release_if_unaliased!(xhalf, (ret_x, ret_r, b, x₀))
-        t !== nothing && _release_if_unaliased!(t, (ret_x, ret_r, b, x₀))
-        _release_if_unaliased!(x, (ret_x, ret_r, b, x₀))
-        _release_if_unaliased!(r, (ret_x, ret_r, b, x₀))
+        p !== nothing && _release_if_unaliased!(p, (ret_x, ret_r, b, x₀, r_shadow))
+        v !== nothing && _release_if_unaliased!(v, (ret_x, ret_r, b, x₀, r_shadow, p))
+        s !== nothing && _release_if_unaliased!(s, (ret_x, ret_r, b, x₀, r_shadow, p, v))
+        xhalf !== nothing && _release_if_unaliased!(xhalf, (ret_x, ret_r, b, x₀, r_shadow, p, v, s))
+        t !== nothing && _release_if_unaliased!(t, (ret_x, ret_r, b, x₀, r_shadow, p, v, s, xhalf))
+        _release_if_unaliased!(x, (ret_x, ret_r, b, x₀, r_shadow, p, v, s, xhalf, t))
+        _release_if_unaliased!(r, (ret_x, ret_r, b, x₀, r_shadow, p, v, s, xhalf, t, x))
     end
     error("unreachable")
 end

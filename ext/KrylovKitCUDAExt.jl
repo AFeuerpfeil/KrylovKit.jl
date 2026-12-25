@@ -90,6 +90,20 @@ function KrylovKit.release!(x::CuArray)
     return nothing
 end
 
+"""
+    KrylovKit._release_colview!(cv::CuArray)
+
+Internal hook to release a derived `CuArray` view via `CUDA.unsafe_free!(cv)` when
+`sizeof(cv) > 0`.
+
+Call ONLY from:
+- `_release_basis_storage!` after filtering `c.data.rc === d_rc` (so foreign views are
+  never freed), or
+- `KrylovKit._release_derived!(parent, child)` on freshly created temporary derived views
+  (`view`, `vec`, `reshape`, `flatstorage`) where `child !== parent`.
+
+Do not call directly on borrowed, returned, or unverified `CuArray` instances.
+"""
 function KrylovKit._release_colview!(cv::CuArray)
     sizeof(cv) > 0 && CUDA.unsafe_free!(cv)
     return nothing
