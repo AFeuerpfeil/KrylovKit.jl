@@ -514,3 +514,62 @@ KrylovKit.release!(w::WrapCuVec) = KrylovKit.release!(w.data)
     @test sol_w.data.data.rc.count[] == 1
     @test Array(d_w .* sol_w.data) ≈ orig_wb rtol = 1.0f-2
 end
+
+@testset "GPU GMRES peak mempool slope ≈ 1v/K (E1-fix3 + E8)" begin
+    # Measure CU_MEMPOOL_ATTR_USED_MEM_HIGH across K ∈ (4, 8, 12) for maxiter=1 on both
+    # OrthonormalBasisSpec and StridedBasisSpec. With basis + fact.r released before the
+    # explicit residual recomputation and idle outer `r` released during the inner loop,
+    # peak slope must be ≈ 1v per extra Krylov dimension (0.8–1.25).
+    n_k = 2_000_000 # 8 MiB per Float32 vector
+    v_bytes = n_k * sizeof(Float32)
+    b_k = CUDA.randn(Float32, n_k)
+    x0_k = CUDA.zeros(Float32, n_k)
+    # Non-diagonal shift to prevent early convergence before K steps
+    shift_k = CuArray(Float32.(1.0f0 .+ 0.5f0 .* sin.(Float32.(1:n_k))))
+    op_ns = x -> shift_k .* x
+    # Reset helper: CUDA driver mempool high-water attribute (supports CUDA 5 & 6)
+    dev = CUDA.device()
+    pool = CUDA.memory_pool(dev)
+    attr_mod = isdefined(CUDA, :CU_MEMPOOL_ATTR_USED_MEM_HIGH) ? CUDA : CUDA.CUDACore
+    attr_high = attr_mod.CU_MEMPOOL_ATTR_USED_MEM_HIGH
+    function _reset_pool_high!()
+        CUDA.synchronize()
+        GC.gc(true)
+        attr_mod.attribute!(pool, attr_high, UInt64(0))
+        return nothing
+    end
+    function _get_pool_high()
+        CUDA.synchronize()
+        return attr_mod.attribute(UInt64, pool, attr_high)
+    end
+
+    for (bname, bspec) in (("OrthonormalBasis", OrthonormalBasisSpec()), ("StridedBasis", StridedBasisSpec()))
+        # Warmup once per basis spec and release returned vectors before measuring
+        sol_w, info_w = linsolve(op_ns, b_k, x0_k, GMRES(; krylovdim = 4, maxiter = 1, tol = 1.0f-12, verbosity = SILENT_LEVEL, basis = bspec))
+        KrylovKit.release!(sol_w)
+        KrylovKit.release!(info_w.residual)
+        peaks = Float64[]
+        Ks = (4, 8, 12)
+        # Test baseline peak comparison: use `used_memory_current` right before each run
+        attr_curr = attr_mod.CU_MEMPOOL_ATTR_USED_MEM_CURRENT
+        for K in Ks
+            _reset_pool_high!()
+            base_mem = attr_mod.attribute(UInt64, pool, attr_curr)
+            sol_t, info_t = linsolve(op_ns, b_k, x0_k, GMRES(; krylovdim = K, maxiter = 1, tol = 1.0f-12, verbosity = SILENT_LEVEL, basis = bspec))
+            hi = _get_pool_high()
+            delta_v = (Float64(hi) - Float64(base_mem)) / Float64(v_bytes)
+            push!(peaks, delta_v)
+            @info "GPU GMRES peak" basis = bname K = K delta_v = round(delta_v; digits = 2)
+            KrylovKit.release!(sol_t)
+            KrylovKit.release!(info_t.residual)
+        end
+        # Linear slope across K = 4 -> 8 -> 12
+        slope_4_8 = (peaks[2] - peaks[1]) / 4.0
+        slope_8_12 = (peaks[3] - peaks[2]) / 4.0
+        slope_4_12 = (peaks[3] - peaks[1]) / 8.0
+        @info "GPU GMRES peak slopes" basis = bname slope_4_8 slope_8_12 slope_4_12 peaks
+        @test 0.8 <= slope_4_8 <= 1.25
+        @test 0.8 <= slope_8_12 <= 1.25
+        @test 0.8 <= slope_4_12 <= 1.25
+    end
+end

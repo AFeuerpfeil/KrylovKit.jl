@@ -52,9 +52,22 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     # Track whether `fact` was already released on a normal exit; on exception `finally`
     # releases `fact` while preserving caller-owned `x₀` and `b`.
     ok = false
+    fact_released = false
+    r_released = false
     converged = 0
     try
         while true # restart loop
+            # Release the idle outer residual `r` during the inner Arnoldi loop when its
+            # storage is actually reclaimable and it is not aliased with caller inputs, `x`,
+            # or `fact`. It will be reallocated on demand after the loop.
+            # Note: `iter` retains a reference to `r` only until the next restart constructs
+            # a new `ArnoldiIterator`; `expand!` never reads `iter.x₀` (only checks `r !== iter.x₀`).
+            if !r_released && _releases_storage(r) &&
+                    r !== x₀ && r !== b && r !== x &&
+                    !_basis_contains_ref(fact.V, r) && r !== fact.r
+                release!(r)
+                r_released = true
+            end
             numiter += 1
             # QR of the starting Hessenberg matrix; y[1:(k + 1)] holds the residual in the basis
             # extended with residual(fact) / normres(fact)
@@ -107,7 +120,11 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             # Update x
             V = basis(fact)
             x_new = unproject!!(x, V, view(y, 1:k), 1, 1)
-            _release_if_unaliased!(x, (x_new, x₀, b, r))
+            if r_released
+                _release_if_unaliased!(x, (x_new, x₀, b))
+            else
+                _release_if_unaliased!(x, (x_new, x₀, b, r))
+            end
             x = x_new
 
             kept = 0 # length of the factorization kept by a deflated restart
@@ -122,23 +139,39 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                     for i in 1:k
                         rmul!(V, gs[i]')
                     end
-                    r_old = r
-                    r_new = scale!!(r, V[k + 1], y[k + 1])
-                    if r_old !== r_new && r_old !== b && r_old !== x₀ && r_old !== x &&
-                            !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
-                        release!(r_old)
+                    if r_released
+                        r = scale(V[k + 1], y[k + 1])
+                        r_released = false
+                    else
+                        r_old = r
+                        r_new = scale!!(r, V[k + 1], y[k + 1])
+                        if r_old !== r_new && r_old !== b && r_old !== x₀ && r_old !== x &&
+                                !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
+                            release!(r_old)
+                        end
+                        r = r_new
                     end
-                    r = r_new
                 end
             else
                 # Recompute residual and its norm explicitly, to ensure that no
                 # numerical errors have accumulated
-                r_old = r
-                r_tmp = scale!!(r, b, 1)
-                if r_old !== r_tmp && r_old !== b && r_old !== x₀ && r_old !== x &&
-                        !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
-                    release!(r_old)
+                if r_released
+                    r_tmp = scale(b, one(T))
+                    r = r_tmp
+                    r_released = false
+                else
+                    r_old = r
+                    r_tmp = scale!!(r, b, 1)
+                    if r_old !== r_tmp && r_old !== b && r_old !== x₀ && r_old !== x &&
+                            !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
+                        release!(r_old)
+                    end
+                    r = r_tmp
                 end
+                # Release basis and `fact.r` before explicit residual recomputation so
+                # `Ax = apply(operator, x, α₀, α₁)` does not overlap with the full basis.
+                _release_gmres_fact!(fact, x, r_tmp, x₀, b)
+                fact_released = true
                 Ax = apply(operator, x, α₀, α₁)
                 r_new = add!!(r_tmp, Ax, -1)
                 _release_if_unaliased!(Ax, (r_new, x, b, x₀))
@@ -172,15 +205,21 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             if kept == 0
                 # Restart Arnoldi factorization with new r
                 iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
-                fact = initialize!(iter, fact; verbosity = SILENT_LEVEL)
-                numops += 1 # initialize! applies operator once
+                if fact_released
+                    fact = initialize(iter; verbosity = SILENT_LEVEL)
+                    sizehint!(fact, alg.krylovdim + 1)
+                    fact_released = false
+                else
+                    fact = initialize!(iter, fact; verbosity = SILENT_LEVEL)
+                end
+                numops += 1 # initialize / initialize! applies operator once
                 y[1] = β
                 y[2] = zero(T)
             end
         end
         ok = true
     finally
-        if !ok
+        if !ok && !fact_released
             V = fact.V
             old_r = fact.r
             r_aliased = _basis_contains_ref(V, old_r)
@@ -190,7 +229,13 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             end
         end
     end
-    _release_gmres_fact!(fact, x, r, x₀, b)
+    if !fact_released
+        if r_released
+            _release_gmres_fact!(fact, x, nothing, x₀, b)
+        else
+            _release_gmres_fact!(fact, x, r, x₀, b)
+        end
+    end
     return (x, ConvergenceInfo(converged, r, β, numiter, numops))
 end
 

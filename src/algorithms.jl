@@ -463,6 +463,13 @@ be kept. `deflationdim` should satisfy `0 <= deflationdim < krylovdim`, and defl
 the scalar type of the problem to be a `BlasFloat`. A typical choice is
 `deflationdim = div(krylovdim, 3)`.
 
+!!! note "Memory usage with `StridedBasis`"
+
+    When `deflationdim > 0` is used with [`StridedBasisSpec`](@ref), the deflated restart
+    calls [`basistransform!`](@ref), which lazily allocates an extra `(n, krylovdim + 1)`
+    scratch buffer (doubling basis memory on device). Use [`OrthonormalBasisSpec`](@ref)
+    or keep `deflationdim == 0` when device memory is tight.
+
 See also: [`linsolve`](@ref), [`BiCG`](@ref), [`BiCGStab`](@ref), [`CG`](@ref), [`LSMR`](@ref),
 [`MINRES`](@ref)
 """

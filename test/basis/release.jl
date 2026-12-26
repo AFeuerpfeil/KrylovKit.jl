@@ -450,9 +450,172 @@ end
         @test_throws ErrorException linsolve(f_boom, b, x0, GMRES(; krylovdim = 5, maxiter = 5, tol = 1.0e-12, verbosity = SILENT_LEVEL))
         @test !b.released && !x0.released
         @test count(v -> v.released, values(_CV_REGISTRY)) > 0
+
+        # 13. GMRES releases basis + fact.r BEFORE explicit residual check `Ax = apply(op, x, ...)`
+        #     and produces bitwise-identical output to plain Vector path (including false-convergence restart).
+        #     Disable KrylovKit multithreading so plain Vector uses the same sequential summation order as CountingVec.
+        prev_nt = KrylovKit.get_num_threads()
+        KrylovKit.disable_threads()
+        try
+            _cv_reset!()
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            fact_op_calls = Ref(0)
+            released_at_call6 = Ref(0)
+            f_probe = v -> begin
+                fact_op_calls[] += 1
+                if fact_op_calls[] == 6 # 1 init (y0) + 1 init (Arnoldi) + 3 expand = 5; call 6 is explicit residual check
+                    released_at_call6[] = count(w -> w.released, values(_CV_REGISTRY))
+                end
+                _cv_new(A_nsr * _cv_check(v))
+            end
+            sol_probe, info_probe = linsolve(f_probe, b, x0, GMRES(; krylovdim = 4, maxiter = 1, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+            f_ref = v -> A_nsr * v
+            sol_ref, info_ref = linsolve(f_ref, copy(x0_raw), zeros(m), GMRES(; krylovdim = 4, maxiter = 1, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+            @test fact_op_calls[] == 6
+            # At call 6 (explicit residual check), all 4 basis vectors and fact.r MUST already be released!
+            @test released_at_call6[] >= 5
+            @test _assert_safety((b, x0), (sol_probe, info_probe.residual)) >= 5
+            @test reinterpret.(UInt64, sol_probe.data) == reinterpret.(UInt64, sol_ref)
+            @test reinterpret.(UInt64, info_probe.residual.data) == reinterpret.(UInt64, info_ref.residual)
+            @test reinterpret(UInt64, info_probe.normres) === reinterpret(UInt64, info_ref.normres)
+            @test info_probe.numiter === info_ref.numiter && info_probe.numops === info_ref.numops
+        finally
+            KrylovKit.set_num_threads(prev_nt)
+        end
+
+        # Verify restart after explicit residual check (false convergence: β_arnoldi <= tol, β_true > tol)
+        # uses `initialize(iter)` cleanly when `fact_released == true`, and keeps inputs live.
+        _cv_reset!()
+        b = _cv_new(copy(x0_raw))
+        x0 = _cv_new(zeros(m))
+        false_conv_calls = Ref(0)
+        f_fc = v -> begin
+            false_conv_calls[] += 1
+            out = A_nsr * _cv_check(v)
+            if false_conv_calls[] <= 3
+                out .+= 1.0e-6 .* _cv_check(v)
+            end
+            _cv_new(out)
+        end
+        sol_fc, info_fc = linsolve(f_fc, b, x0, GMRES(; krylovdim = m, maxiter = 2, tol = 1.0e-11, verbosity = SILENT_LEVEL))
+        @test info_fc.numiter == 2
+        @test _assert_safety((b, x0), (sol_fc, info_fc.residual)) > 0
+
+        # Verify TrackingBasisSpec receives release_basis! before residual check and again on exit after restart
+        _TB_RELEASE_COUNT[] = 0
+        fc_tb_calls = Ref(0)
+        f_fc_tb = v -> begin
+            fc_tb_calls[] += 1
+            out = A_nsr * v
+            if fc_tb_calls[] <= 3
+                out .+= 1.0e-6 .* v
+            end
+            out
+        end
+        spec_fc = TrackingBasisSpec(Int[])
+        _, info_fctb = linsolve(f_fc_tb, copy(x0_raw), zeros(m), GMRES(; krylovdim = m, maxiter = 2, tol = 1.0e-11, verbosity = SILENT_LEVEL, basis = spec_fc))
+        @test info_fctb.numiter == 2
+        @test _TB_RELEASE_COUNT[] == 2 # once before explicit residual check in iter 1, once on exit in iter 2
+
+        # 14. Reclaimable-storage vector (`_releases_storage == true`): idle outer `r` is freed
+        #     during the inner Arnoldi loop and reallocated cleanly at restart / explicit residual check.
+        #     (Test uses a dedicated ReleasingCountingVec defined at bottom of this file.)
     finally
         _CV_TRACKING[] = false
         _cv_reset!()
+    end
+end
+
+# Vector type opting into `_releases_storage == true` (mirrors CuArray / GPUKrylovVec)
+mutable struct ReleasingCountingVec{T <: Number}
+    id::Int
+    data::Vector{T}
+    released::Bool
+    release_count::Int
+end
+const _RCV_REGISTRY = Dict{Int, ReleasingCountingVec}()
+function _rcv_new(data::Vector{T}) where {T <: Number}
+    id = (_CV_NEXT_ID[] += 1)
+    v = ReleasingCountingVec{T}(id, data, false, 0)
+    _CV_TRACKING[] && (_RCV_REGISTRY[id] = v)
+    return v
+end
+_rcv_check(v::ReleasingCountingVec) = v.released ? error("Use-after-release on ReleasingCountingVec(id=$(v.id))") : v.data
+function KrylovKit.release!(v::ReleasingCountingVec)
+    v.release_count += 1
+    if !v.released
+        v.released = true
+        fill!(v.data, eltype(v.data)(NaN))
+    end
+    return nothing
+end
+KrylovKit._releases_storage(::ReleasingCountingVec) = true
+VectorInterface.scalartype(::Type{ReleasingCountingVec{T}}) where {T} = T
+VectorInterface.zerovector(v::ReleasingCountingVec, ::Type{S}) where {S <: Number} = _rcv_new(zeros(S, length(_rcv_check(v))))
+VectorInterface.zerovector!(v::ReleasingCountingVec) = (fill!(_rcv_check(v), zero(eltype(v.data))); v)
+VectorInterface.zerovector!!(v::ReleasingCountingVec) = VectorInterface.zerovector!(v)
+VectorInterface.scale(v::ReleasingCountingVec, α::Number) = _rcv_new(scale(_rcv_check(v), α))
+VectorInterface.scale!(v::ReleasingCountingVec, α::Number) = (scale!(_rcv_check(v), α); v)
+VectorInterface.scale!(w::ReleasingCountingVec, v::ReleasingCountingVec, α::Number) = (scale!(_rcv_check(w), _rcv_check(v), α); w)
+VectorInterface.scale!!(v::ReleasingCountingVec, α::Number) = (scale!(_rcv_check(v), α); v)
+VectorInterface.scale!!(w::ReleasingCountingVec, v::ReleasingCountingVec, α::Number) = (scale!(_rcv_check(w), _rcv_check(v), α); w)
+VectorInterface.add(v::ReleasingCountingVec, w::ReleasingCountingVec, α::Number, β::Number) = _rcv_new(add(_rcv_check(v), _rcv_check(w), α, β))
+VectorInterface.add!(v::ReleasingCountingVec, w::ReleasingCountingVec, α::Number, β::Number) = (add!(_rcv_check(v), _rcv_check(w), α, β); v)
+VectorInterface.add!!(v::ReleasingCountingVec, w::ReleasingCountingVec, α::Number, β::Number) = (add!(_rcv_check(v), _rcv_check(w), α, β); v)
+VectorInterface.inner(v::ReleasingCountingVec, w::ReleasingCountingVec) = inner(_rcv_check(v), _rcv_check(w))
+VectorInterface.norm(v::ReleasingCountingVec) = norm(_rcv_check(v))
+
+@testset "GMRES idle outer residual release (_releases_storage == true)" begin
+    m = 20
+    A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+    x0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # Restarted GMRES (multiple cycles + explicit residual check)
+        empty!(_RCV_REGISTRY)
+        b = _rcv_new(copy(x0_raw))
+        x0 = _rcv_new(zeros(m))
+        op_calls = Ref(0)
+        released_during_inner = Ref(0)
+        f_op = v -> begin
+            op_calls[] += 1
+            if op_calls[] == 3 # first expand! call, inside inner loop
+                released_during_inner[] = count(w -> w.released, values(_RCV_REGISTRY))
+            end
+            _rcv_new(A_nsr * _rcv_check(v))
+        end
+        sol, info = linsolve(f_op, b, x0, GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        f_cv_ref = v -> _cv_new(A_nsr * _cv_check(v))
+        sol_ref, info_ref = linsolve(f_cv_ref, _cv_new(copy(x0_raw)), _cv_new(zeros(m)), GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info.converged == 1
+        @test released_during_inner[] >= 1 # outer `r` released before inner loop expand!
+        @test !b.released && !x0.released && !sol.released && !info.residual.released
+        @test all(w -> w.release_count <= 1, values(_RCV_REGISTRY))
+        @test reinterpret.(UInt64, sol.data) == reinterpret.(UInt64, sol_ref.data)
+        @test reinterpret.(UInt64, info.residual.data) == reinterpret.(UInt64, info_ref.residual.data)
+        @test reinterpret(UInt64, info.normres) === reinterpret(UInt64, info_ref.normres)
+        @test info.numiter === info_ref.numiter && info.numops === info_ref.numops
+
+        # GMRES-DR with deflation restarts and _releases_storage == true
+        empty!(_RCV_REGISTRY)
+        b2 = _rcv_new(copy(x0_raw))
+        x02 = _rcv_new(zeros(m))
+        f_dr = v -> _rcv_new(A_nsr * _rcv_check(v))
+        sol_dr, info_dr = linsolve(f_dr, b2, x02, GMRES(; krylovdim = 6, deflationdim = 2, maxiter = 15, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        sol_dr_ref, info_dr_ref = linsolve(f_cv_ref, _cv_new(copy(x0_raw)), _cv_new(zeros(m)), GMRES(; krylovdim = 6, deflationdim = 2, maxiter = 15, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_dr.converged == 1
+        @test !b2.released && !x02.released && !sol_dr.released && !info_dr.residual.released
+        @test all(w -> w.release_count <= 1, values(_RCV_REGISTRY))
+        @test reinterpret.(UInt64, sol_dr.data) == reinterpret.(UInt64, sol_dr_ref.data)
+        @test reinterpret.(UInt64, info_dr.residual.data) == reinterpret.(UInt64, info_dr_ref.residual.data)
+        @test info_dr.numiter === info_dr_ref.numiter && info_dr.numops === info_dr_ref.numops
+    finally
+        _CV_TRACKING[] = false
+        empty!(_RCV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
     end
 end
 

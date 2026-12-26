@@ -45,6 +45,16 @@ Safety contract:
 @inline release!(x) = nothing
 
 """
+    _releases_storage(x) -> Bool
+
+Internal trait returning `true` when `release!(x)` actually frees reusable storage
+(e.g. device memory on `CuArray` or `GPUKrylovVec`). Defaults to `false` so CPU paths
+avoid unnecessary reallocation overhead (such as freeing and reallocating the idle
+outer residual vector `r` inside restarted `GMRES`).
+"""
+@inline _releases_storage(x) = false
+
+"""
     release_basis!(b::Basis) -> nothing
 
 Opt-in eager-release hook called by KrylovKit solvers inside `try ... finally` when a

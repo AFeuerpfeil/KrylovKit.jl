@@ -90,6 +90,8 @@ function KrylovKit.release!(x::CuArray)
     return nothing
 end
 
+KrylovKit._releases_storage(::CuArray) = true
+
 """
     KrylovKit._release_colview!(cv::CuArray)
 
