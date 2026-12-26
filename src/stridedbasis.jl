@@ -270,18 +270,32 @@ end
 # ==============================================================================
 
 """
-    StridedBasisSpec() <: AbstractBasisSpec
+    StridedBasisSpec(; chunk_cols::Integer = 0) <: AbstractBasisSpec
 
-Basis specification that allocates a contiguous column-stored [`StridedBasis`](@ref)
-backed by a single preallocated `AbstractMatrix` (`Matrix` on CPU, `CuMatrix` on GPU
-via `KrylovKitCUDAExt`).
+Basis specification that allocates a column-stored [`StridedBasis`](@ref) backed by
+`AbstractMatrix` storage (`Matrix` on CPU, `CuMatrix` on GPU via `KrylovKitCUDAExt`).
+
+When `chunk_cols == 0` (the default), a single contiguous `(n, maxdim)` matrix is
+preallocated upfront. When `chunk_cols > 0`, columns are stored in a `Vector` of lazily
+allocated chunks, each of size `(n, min(chunk_cols, remaining))`, reused across restarts
+(shrinking logically via `truncate!` / `resize!` / `empty!`, not physically). This avoids
+large single contiguous allocations in fragmented GPU memory pools while preserving
+BLAS-2/3 efficiency per chunk.
 
 For vector types where `flatstorage(v) === nothing` or `!isbitstype(eltype(flatstorage(v)))`
 (such as `Tuple`, `RealVec`, `InnerProductVec`, `MinimalVec`, or `Vector{BigFloat}`),
 `allocate_basis(::StridedBasisSpec, v, maxdim)` falls back in a type-stable manner to
 `allocate_basis(OrthonormalBasisSpec(), v, maxdim)`.
 """
-struct StridedBasisSpec <: AbstractBasisSpec end
+struct StridedBasisSpec <: AbstractBasisSpec
+    chunk_cols::Int
+    function StridedBasisSpec(chunk_cols::Integer)
+        c = Int(chunk_cols)
+        c >= 0 || throw(ArgumentError("StridedBasisSpec chunk_cols must be >= 0, got $c"))
+        return new(c)
+    end
+end
+StridedBasisSpec(; chunk_cols::Integer = 0) = StridedBasisSpec(chunk_cols)
 
 """
     StridedBasis{T, S, M, P, W, H, B} <: Basis{T}
@@ -323,6 +337,8 @@ mutable struct StridedBasis{
     dhbuf::Union{Nothing, B}
     dUbuf::Union{Nothing, M}
     hUbuf::Union{Nothing, Matrix{S}}
+    chunk_cols::Int
+    chunks::Vector{M}
 end
 
 function _normalize_weights(data::AbstractMatrix{S}, weights::Nothing) where {S <: Number}
@@ -376,19 +392,101 @@ function StridedBasis(
     T = eltype(colvecs)
     B = typeof(similar(data, S, 0))
     return StridedBasis{T, S, M, P, typeof(w), typeof(hbuf_val), B}(
-        data, k, maxdim, proto, colvecs, w, hbuf_val, nothing, nothing, nothing, nothing, nothing
+        data, k, maxdim, proto, colvecs, w, hbuf_val, nothing, nothing, nothing, nothing, nothing,
+        0, M[]
     )
 end
 
-function allocate_basis(::StridedBasisSpec, v::T, maxdim::Int) where {T}
+function _chunked_strided_basis(
+        data0::M, maxdim::Int, proto::P,
+        weights::W, chunk_cols::Int;
+        hbuf::Union{Nothing, AbstractVector{S}} = nothing,
+    ) where {
+        S <: Number, M <: AbstractMatrix{S}, P,
+        W <: Union{Nothing, AbstractVector{<:Real}},
+    }
+    maxdim >= 0 || throw(ArgumentError("maxdim = $maxdim must be >= 0"))
+    chunk_cols > 0 || throw(ArgumentError("chunk_cols = $chunk_cols must be > 0"))
+    w = _normalize_weights(data0, weights)
+    if hbuf === nothing
+        hbuf_val = Vector{S}(undef, maxdim)
+    else
+        length(hbuf) == maxdim || throw(DimensionMismatch("length(hbuf) = $(length(hbuf)) != maxdim = $maxdim"))
+        hbuf_val = hbuf
+    end
+    T = typeof(proto)
+    colvecs = Vector{T}(undef, 0)
+    chunks = Vector{M}(undef, 0)
+    if maxdim > 0
+        sizehint!(colvecs, maxdim)
+        sizehint!(chunks, cld(maxdim, chunk_cols))
+    end
+    B = typeof(similar(data0, S, 0))
+    return StridedBasis{T, S, M, P, typeof(w), typeof(hbuf_val), B}(
+        data0, 0, maxdim, proto, colvecs, w, hbuf_val, nothing, nothing, nothing, nothing, nothing,
+        chunk_cols, chunks
+    )
+end
+
+@inline _is_chunked(b::StridedBasis) = b.chunk_cols > 0
+
+@inline function _col_chunk_and_loc(b::StridedBasis{<:Any, <:Any, M}, i::Int) where {M}
+    if b.chunk_cols > 0
+        q, r = divrem(i - 1, b.chunk_cols)
+        return (@inbounds b.chunks[q + 1])::M, r + 1
+    end
+    return b.data, i
+end
+
+@noinline function _grow_chunks!(b::StridedBasis{T, S, M}, target_ci::Int) where {T, S, M}
+    c = b.chunk_cols
+    while length(b.chunks) < target_ci
+        next_ci = length(b.chunks) + 1
+        col_lo = (next_ci - 1) * c + 1
+        c_len = min(c, b.maxdim - col_lo + 1)
+        ch = flatalloc(b.proto, c_len)::M
+        if b.weights !== nothing
+            fill!(ch, zero(S))
+        end
+        push!(b.chunks, ch)
+        n = size(ch, 1)
+        @inbounds for j in 1:c_len
+            col = _column_view(ch, j, n)
+            cv = wrapflat(b.proto, col)
+            _release_derived!(cv, col)
+            push!(b.colvecs, cv)
+        end
+    end
+    return nothing
+end
+
+@inline function _ensure_chunk!(b::StridedBasis{<:Any, <:Any, M}, ci::Int) where {M}
+    ci > length(b.chunks) && _grow_chunks!(b, ci)
+    return (@inbounds b.chunks[ci])::M
+end
+
+@inline function _ensure_col_chunk_and_loc!(b::StridedBasis{<:Any, <:Any, M}, i::Int) where {M}
+    if b.chunk_cols > 0
+        q, r = divrem(i - 1, b.chunk_cols)
+        return _ensure_chunk!(b, q + 1), r + 1
+    end
+    return b.data, i
+end
+
+function allocate_basis(spec::StridedBasisSpec, v::T, maxdim::Int) where {T}
     fv = flatstorage(v)
     ok = fv !== nothing && isbitstype(eltype(fv))
     _release_derived!(v, fv)
     if !ok
         return allocate_basis(OrthonormalBasisSpec(), v, maxdim)
     end
-    data = flatalloc(v, maxdim)
     w = innerweights(v)
+    if spec.chunk_cols > 0
+        # Zero-column (n, 0) placeholder preserves type M, row count n, and device trait with 0 B storage.
+        data0 = flatalloc(v, 0)
+        return _chunked_strided_basis(data0, maxdim, v, w, spec.chunk_cols)
+    end
+    data = flatalloc(v, maxdim)
     if w !== nothing
         # Zero-init padding when weighted so 0.0 * NaN cannot poison projections (R-MEM5).
         fill!(data, zero(eltype(data)))
@@ -408,7 +506,8 @@ Return the lazily allocated `(n, maxdim)` device-homogeneous scratch matrix for 
 @inline function _ensure_buf!(b::StridedBasis{<:Any, S, M}) where {S, M}
     buf = b.buf
     if buf === nothing
-        buf = flatalloc(b.proto, b.maxdim)
+        ncols = b.chunk_cols > 0 ? min(b.chunk_cols, b.maxdim) : b.maxdim
+        buf = flatalloc(b.proto, ncols)
         b.buf = buf
     end
     return buf::M
@@ -495,7 +594,37 @@ Allocate a fresh backing matrix via `flatalloc(b.proto, b.maxdim)`, copy active 
 `1:b.k`, rebuild pre-cached `colvecs`, share immutable `proto`/`weights`, and reset lazy
 scratch buffers (`wbuf`, `buf`, `dhbuf`, `dUbuf`, `hUbuf`) to `nothing`.
 """
-function copy_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, M, P, W, H, B}
+function _copy_strided_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, M, P, W, H, B}
+    newhbuf = similar(b.hbuf)
+    if b.chunk_cols > 0
+        newdata0 = flatalloc(b.proto, 0)::M
+        newcolvecs = Vector{T}(undef, 0)
+        newchunks = Vector{M}(undef, 0)
+        if b.maxdim > 0
+            sizehint!(newcolvecs, b.maxdim)
+            sizehint!(newchunks, cld(b.maxdim, b.chunk_cols))
+        end
+        nb = StridedBasis{T, S, M, P, W, H, B}(
+            newdata0, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
+            newhbuf, nothing, nothing, nothing, nothing, nothing,
+            b.chunk_cols, newchunks
+        )
+        if b.k > 0
+            c = b.chunk_cols
+            nactive_chunks = fld(b.k - 1, c) + 1
+            for ci in 1:nactive_chunks
+                dch = _ensure_chunk!(nb, ci)
+                sch = @inbounds b.chunks[ci]
+                w_copy = min(size(sch, 2), b.k - (ci - 1) * c)
+                dst = view(dch, :, 1:w_copy)
+                src = view(sch, :, 1:w_copy)
+                copyto!(dst, src)
+                _release_derived!(sch, src)
+                _release_derived!(dch, dst)
+            end
+        end
+        return nb
+    end
     newdata = flatalloc(b.proto, b.maxdim)
     if b.weights !== nothing
         fill!(newdata, zero(S))
@@ -508,32 +637,18 @@ function copy_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, M, P, W, 
         _release_derived!(newdata, dst)
     end
     newcolvecs = _build_colvecs(newdata, b.proto, b.maxdim)
-    newhbuf = similar(b.hbuf)
     return StridedBasis{T, S, M, P, W, H, B}(
         newdata, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
-        newhbuf, nothing, nothing, nothing, nothing, nothing
+        newhbuf, nothing, nothing, nothing, nothing, nothing,
+        0, M[]
     )
 end
 
+copy_basis(b::StridedBasis) = _copy_strided_basis(b)
+
 function Base.deepcopy_internal(b::StridedBasis{T, S, M, P, W, H, B}, stackdict::IdDict) where {T, S, M, P, W, H, B}
     haskey(stackdict, b) && return stackdict[b]::StridedBasis{T, S, M, P, W, H, B}
-    newdata = flatalloc(b.proto, b.maxdim)
-    if b.weights !== nothing
-        fill!(newdata, zero(S))
-    end
-    if b.k > 0
-        dst = view(newdata, :, 1:b.k)
-        src = view(b.data, :, 1:b.k)
-        copyto!(dst, src)
-        _release_derived!(b.data, src)
-        _release_derived!(newdata, dst)
-    end
-    newcolvecs = _build_colvecs(newdata, b.proto, b.maxdim)
-    newhbuf = similar(b.hbuf)
-    c = StridedBasis{T, S, M, P, W, H, B}(
-        newdata, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
-        newhbuf, nothing, nothing, nothing, nothing, nothing
-    )
+    c = _copy_strided_basis(b)
     stackdict[b] = c
     return c
 end
@@ -561,11 +676,12 @@ end
 function Base.setindex!(b::StridedBasis, v, i::Integer)
     @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_compatible(b, v)
-    dst = view(b.data, :, i)
+    mat, loc = _col_chunk_and_loc(b, Int(i))
+    dst = view(mat, :, loc)
     fv = flatstorage(v)
     copyto!(dst, fv)
     _release_derived!(v, fv)
-    _release_derived!(b.data, dst)
+    _release_derived!(mat, dst)
     return b
 end
 
@@ -576,11 +692,12 @@ function Base.push!(b::StridedBasis, v)
         "Pass a larger `maxdim` keyword argument to the iterator (e.g. `maxdim >= number of expand! steps + 1`)."
     ))
     _check_compatible(b, v)
-    dst = view(b.data, :, knew)
+    mat, loc = _ensure_col_chunk_and_loc!(b, knew)
+    dst = view(mat, :, loc)
     fv = flatstorage(v)
     copyto!(dst, fv)
     _release_derived!(v, fv)
-    _release_derived!(b.data, dst)
+    _release_derived!(mat, dst)
     b.k = knew
     return b
 end
@@ -595,9 +712,10 @@ end
 
 function Base.pop!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot pop! from an empty StridedBasis"))
-    col = view(b.data, :, b.k)
+    mat, loc = _col_chunk_and_loc(b, b.k)
+    col = view(mat, :, loc)
     out = _copy_owned(b.proto, col)
-    _release_derived!(b.data, col)
+    _release_derived!(mat, col)
     b.k -= 1
     return out
 end
@@ -612,15 +730,18 @@ using a forward column-by-column loop (safe on CUDA where overlapping `copyto!` 
 """
 function Base.popfirst!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot popfirst! from an empty StridedBasis"))
-    col1 = view(b.data, :, 1)
+    mat1, loc1 = _col_chunk_and_loc(b, 1)
+    col1 = view(mat1, :, loc1)
     out = _copy_owned(b.proto, col1)
-    _release_derived!(b.data, col1)
+    _release_derived!(mat1, col1)
     for j in 1:(b.k - 1)
-        dst = view(b.data, :, j)
-        src = view(b.data, :, j + 1)
+        dmat, dloc = _col_chunk_and_loc(b, j)
+        smat, sloc = _col_chunk_and_loc(b, j + 1)
+        dst = view(dmat, :, dloc)
+        src = view(smat, :, sloc)
         copyto!(dst, src)
-        _release_derived!(b.data, src)
-        _release_derived!(b.data, dst)
+        _release_derived!(smat, src)
+        _release_derived!(dmat, dst)
     end
     b.k -= 1
     return out
@@ -629,11 +750,13 @@ end
 function _dropfirst!(b::StridedBasis)
     b.k >= 1 || throw(ArgumentError("cannot _dropfirst! from an empty StridedBasis"))
     for j in 1:(b.k - 1)
-        dst = view(b.data, :, j)
-        src = view(b.data, :, j + 1)
+        dmat, dloc = _col_chunk_and_loc(b, j)
+        smat, sloc = _col_chunk_and_loc(b, j + 1)
+        dst = view(dmat, :, dloc)
+        src = view(smat, :, sloc)
         copyto!(dst, src)
-        _release_derived!(b.data, src)
-        _release_derived!(b.data, dst)
+        _release_derived!(smat, src)
+        _release_derived!(dmat, dst)
     end
     b.k -= 1
     return b
@@ -656,7 +779,8 @@ end
 function setscaled!(b::StridedBasis{<:Any, S}, i::Int, x, α::Number) where {S}
     @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_compatible(b, x)
-    dst = view(b.data, :, i)
+    mat, loc = _col_chunk_and_loc(b, i)
+    dst = view(mat, :, loc)
     if iszero(α)
         fill!(dst, zero(S))
     else
@@ -665,7 +789,7 @@ function setscaled!(b::StridedBasis{<:Any, S}, i::Int, x, α::Number) where {S}
         dst .= a .* src
         _release_derived!(x, src)
     end
-    _release_derived!(b.data, dst)
+    _release_derived!(mat, dst)
     return b
 end
 
@@ -676,7 +800,8 @@ function pushscaled!(b::StridedBasis{<:Any, S}, r, α::Number) where {S}
         "Pass a larger `maxdim` keyword argument to the iterator (e.g. `maxdim >= number of expand! steps + 1`)."
     ))
     _check_compatible(b, r)
-    dst = view(b.data, :, knew)
+    mat, loc = _ensure_col_chunk_and_loc!(b, knew)
+    dst = view(mat, :, loc)
     if iszero(α)
         fill!(dst, zero(S))
     else
@@ -685,7 +810,7 @@ function pushscaled!(b::StridedBasis{<:Any, S}, r, α::Number) where {S}
         dst .= a .* src
         _release_derived!(r, src)
     end
-    _release_derived!(b.data, dst)
+    _release_derived!(mat, dst)
     b.k = knew
     return b
 end
@@ -898,6 +1023,32 @@ function _copy_host_mat_to_dev!(
     return dU
 end
 
+@inline function _chunk_segment(c::Int, ci::Int, ch_cols::Int, r_lo::Int, r_hi::Int)
+    g_lo = (ci - 1) * c + 1
+    seg_lo = max(r_lo, g_lo)
+    seg_hi = min(r_hi, g_lo + ch_cols - 1)
+    return (seg_lo - g_lo + 1):(seg_hi - g_lo + 1), (seg_lo - r_lo + 1):(seg_hi - r_lo + 1)
+end
+
+function _project_chunked!(
+        y_dev::AbstractVector{S}, b::StridedBasis{<:Any, S}, xw::AbstractVector,
+        a::S, βs, r_lo::Int, r_hi::Int
+    ) where {S}
+    c = b.chunk_cols
+    ci_lo = fld(r_lo - 1, c) + 1
+    ci_hi = fld(r_hi - 1, c) + 1
+    for ci in ci_lo:ci_hi
+        ch = @inbounds b.chunks[ci]
+        loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), r_lo, r_hi)
+        Vc = view(ch, :, loc_r)
+        yc = view(y_dev, out_r)
+        mul!(yc, Vc', xw, a, βs)
+        _release_derived!(y_dev, yc)
+        _release_derived!(ch, Vc)
+    end
+    return y_dev
+end
+
 function project!!(
         y::AbstractVector, b::StridedBasis{<:Any, S}, x,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
@@ -909,27 +1060,62 @@ function project!!(
     end
     fx = flatstorage(x)
     if eltype(y) === S && fx !== nothing && flatcompatible(b.proto, x) &&
-            !(S <: Real && (α isa Complex || β isa Complex))
-        Vr = view(b.data, :, r)
+            !(S <: Real && (α isa Complex || β isa Complex)) &&
+            (!_is_chunked(b) || r isa AbstractUnitRange{<:Integer})
         xw = _weighted_flat!(b, fx)
         a = convert(S, α)
         βs = iszero(β) ? false : convert(S, β)
-        if _is_device_matrix(b.data) && !_is_device_vector(y)
-            dh = _ensure_dhbuf!(b)
-            dy = view(dh, 1:nr)
-            iszero(β) || _copy_host_to_dev!(dy, y, b.hbuf)
-            mul!(dy, Vr', xw, a, βs)
-            _copy_dev_to_host!(y, dy, b.hbuf)
-            _release_derived!(dh, dy)
+        if _is_chunked(b)
+            r_lo, r_hi = Int(first(r)), Int(last(r))
+            if _is_device_matrix(b.data) && !_is_device_vector(y)
+                dh = _ensure_dhbuf!(b)
+                dy = view(dh, 1:nr)
+                iszero(β) || _copy_host_to_dev!(dy, y, b.hbuf)
+                _project_chunked!(dy, b, xw, a, βs, r_lo, r_hi)
+                _copy_dev_to_host!(y, dy, b.hbuf)
+                _release_derived!(dh, dy)
+            else
+                _project_chunked!(y, b, xw, a, βs, r_lo, r_hi)
+            end
         else
-            mul!(y, Vr', xw, a, βs)
+            Vr = view(b.data, :, r)
+            if _is_device_matrix(b.data) && !_is_device_vector(y)
+                dh = _ensure_dhbuf!(b)
+                dy = view(dh, 1:nr)
+                iszero(β) || _copy_host_to_dev!(dy, y, b.hbuf)
+                mul!(dy, Vr', xw, a, βs)
+                _copy_dev_to_host!(y, dy, b.hbuf)
+                _release_derived!(dh, dy)
+            else
+                mul!(y, Vr', xw, a, βs)
+            end
+            _release_derived!(b.data, Vr)
         end
-        _release_derived!(b.data, Vr)
         _release_derived!(x, fx)
         return y
     end
     _release_derived!(x, fx)
     return _generic_project!!(y, b, x, α, β, r)
+end
+
+function _unproject_chunked!(
+        fy::AbstractVector{S}, b::StridedBasis{<:Any, S}, x_dev::AbstractVector{S},
+        a::S, βs, r_lo::Int, r_hi::Int
+    ) where {S}
+    c = b.chunk_cols
+    ci_lo = fld(r_lo - 1, c) + 1
+    ci_hi = fld(r_hi - 1, c) + 1
+    for ci in ci_lo:ci_hi
+        ch = @inbounds b.chunks[ci]
+        loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), r_lo, r_hi)
+        Vc = view(ch, :, loc_r)
+        xc = view(x_dev, out_r)
+        β_cur = (ci == ci_lo) ? βs : one(S)
+        mul!(fy, Vc, xc, a, β_cur)
+        _release_derived!(x_dev, xc)
+        _release_derived!(ch, Vc)
+    end
+    return fy
 end
 
 function unproject!!(
@@ -943,30 +1129,59 @@ function unproject!!(
     end
     fy = flatstorage(y)
     if fy !== nothing && flatcompatible(b.proto, y) && eltype(x) === S &&
-            !(S <: Real && (α isa Complex || β isa Complex))
-        Vr = view(b.data, :, r)
+            !(S <: Real && (α isa Complex || β isa Complex)) &&
+            (!_is_chunked(b) || r isa AbstractUnitRange{<:Integer})
         a = convert(S, α)
         βs = iszero(β) ? false : convert(S, β)
-        if _is_device_matrix(b.data) && !_is_device_vector(x)
-            dh = _ensure_dhbuf!(b)
-            dx = view(dh, 1:nr)
-            _copy_host_to_dev!(dx, x, b.hbuf)
-            mul!(fy, Vr, dx, a, βs)
-            _release_derived!(dh, dx)
+        if _is_chunked(b)
+            r_lo, r_hi = Int(first(r)), Int(last(r))
+            if _is_device_matrix(b.data) && !_is_device_vector(x)
+                dh = _ensure_dhbuf!(b)
+                dx = view(dh, 1:nr)
+                _copy_host_to_dev!(dx, x, b.hbuf)
+                _unproject_chunked!(fy, b, dx, a, βs, r_lo, r_hi)
+                _release_derived!(dh, dx)
+            else
+                _unproject_chunked!(fy, b, x, a, βs, r_lo, r_hi)
+            end
         else
-            mul!(fy, Vr, x, a, βs)
+            Vr = view(b.data, :, r)
+            if _is_device_matrix(b.data) && !_is_device_vector(x)
+                dh = _ensure_dhbuf!(b)
+                dx = view(dh, 1:nr)
+                _copy_host_to_dev!(dx, x, b.hbuf)
+                mul!(fy, Vr, dx, a, βs)
+                _release_derived!(dh, dx)
+            else
+                mul!(fy, Vr, x, a, βs)
+            end
+            _release_derived!(b.data, Vr)
         end
-        _release_derived!(b.data, Vr)
         _release_derived!(y, fy)
         return y
     elseif S <: Real && fy !== nothing && eltype(fy) === Complex{S} &&
            eltype(x) === Complex{S} && length(fy) == size(b.data, 1) &&
            !_is_device_matrix(b.data) && !_is_device_vector(x) &&
-           fy isa StridedVector{Complex{S}} && x isa StridedVector{Complex{S}}
+           fy isa StridedVector{Complex{S}} && x isa StridedVector{Complex{S}} &&
+           (!_is_chunked(b) || r isa AbstractUnitRange{<:Integer})
         # Mixed-eltype real basis × complex coeffs (R-NUM3): split re/im via two real gemvs.
-        Vr = view(b.data, :, r)
-        _unproject_real_complex_cpu!(fy, Vr, x, α, β)
-        _release_derived!(b.data, Vr)
+        if _is_chunked(b)
+            c = b.chunk_cols
+            r_lo, r_hi = Int(first(r)), Int(last(r))
+            ci_lo = fld(r_lo - 1, c) + 1
+            ci_hi = fld(r_hi - 1, c) + 1
+            for ci in ci_lo:ci_hi
+                ch = @inbounds b.chunks[ci]
+                loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), r_lo, r_hi)
+                Vc = view(ch, :, loc_r)
+                _unproject_real_complex_cpu!(fy, Vc, view(x, out_r), α, ci == ci_lo ? β : true)
+                _release_derived!(ch, Vc)
+            end
+        else
+            Vr = view(b.data, :, r)
+            _unproject_real_complex_cpu!(fy, Vr, x, α, β)
+            _release_derived!(b.data, Vr)
+        end
         _release_derived!(y, fy)
         return y
     end
@@ -997,28 +1212,72 @@ end
     nr == 0 && return b
     fy = flatstorage(y)
     if fy !== nothing && flatcompatible(b.proto, y) && eltype(x) === S &&
-            !(S <: Real && (α isa Complex || β isa Complex))
-        Vr = view(b.data, :, r)
+            !(S <: Real && (α isa Complex || β isa Complex)) &&
+            (!_is_chunked(b) || r isa AbstractUnitRange{<:Integer})
         a = convert(S, α)
-        if _is_device_matrix(b.data) && !_is_device_vector(x)
-            βs = iszero(β) ? false : convert(S, β)
-            dh = _ensure_dhbuf!(b)
-            dx = view(dh, 1:nr)
-            _copy_host_to_dev!(dx, x, b.hbuf)
-            rfy = reshape(fy, :, 1)
-            mul!(Vr, rfy, dx', a, βs)
-            _release_derived!(fy, rfy)
-            _release_derived!(dh, dx)
-        elseif S <: LinearAlgebra.BlasFloat && Vr isa StridedMatrix{S} &&
-                fy isa StridedVector{S} && x isa StridedVector{S}
-            _rank1update_cpu!(Vr, fy, x, a, β)
+        if _is_chunked(b)
+            c = b.chunk_cols
+            r_lo, r_hi = Int(first(r)), Int(last(r))
+            ci_lo = fld(r_lo - 1, c) + 1
+            ci_hi = fld(r_hi - 1, c) + 1
+            if _is_device_matrix(b.data) && !_is_device_vector(x)
+                βs = iszero(β) ? false : convert(S, β)
+                dh = _ensure_dhbuf!(b)
+                dx = view(dh, 1:nr)
+                _copy_host_to_dev!(dx, x, b.hbuf)
+                rfy = reshape(fy, :, 1)
+                for ci in ci_lo:ci_hi
+                    ch = @inbounds b.chunks[ci]
+                    loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), r_lo, r_hi)
+                    Vc = view(ch, :, loc_r)
+                    dxc = view(dx, out_r)
+                    mul!(Vc, rfy, dxc', a, βs)
+                    _release_derived!(dx, dxc)
+                    _release_derived!(ch, Vc)
+                end
+                _release_derived!(fy, rfy)
+                _release_derived!(dh, dx)
+            else
+                βs = iszero(β) ? false : convert(S, β)
+                for ci in ci_lo:ci_hi
+                    ch = @inbounds b.chunks[ci]
+                    loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), r_lo, r_hi)
+                    Vc = view(ch, :, loc_r)
+                    xc = view(x, out_r)
+                    if S <: LinearAlgebra.BlasFloat && Vc isa StridedMatrix{S} &&
+                            fy isa StridedVector{S} && xc isa StridedVector{S}
+                        _rank1update_cpu!(Vc, fy, xc, a, β)
+                    else
+                        rfy = reshape(fy, :, 1)
+                        mul!(Vc, rfy, xc', a, βs)
+                        _release_derived!(fy, rfy)
+                    end
+                    _release_derived!(x, xc)
+                    _release_derived!(ch, Vc)
+                end
+            end
         else
-            βs = iszero(β) ? false : convert(S, β)
-            rfy = reshape(fy, :, 1)
-            mul!(Vr, rfy, x', a, βs)
-            _release_derived!(fy, rfy)
+            Vr = view(b.data, :, r)
+            if _is_device_matrix(b.data) && !_is_device_vector(x)
+                βs = iszero(β) ? false : convert(S, β)
+                dh = _ensure_dhbuf!(b)
+                dx = view(dh, 1:nr)
+                _copy_host_to_dev!(dx, x, b.hbuf)
+                rfy = reshape(fy, :, 1)
+                mul!(Vr, rfy, dx', a, βs)
+                _release_derived!(fy, rfy)
+                _release_derived!(dh, dx)
+            elseif S <: LinearAlgebra.BlasFloat && Vr isa StridedMatrix{S} &&
+                    fy isa StridedVector{S} && x isa StridedVector{S}
+                _rank1update_cpu!(Vr, fy, x, a, β)
+            else
+                βs = iszero(β) ? false : convert(S, β)
+                rfy = reshape(fy, :, 1)
+                mul!(Vr, rfy, x', a, βs)
+                _release_derived!(fy, rfy)
+            end
+            _release_derived!(b.data, Vr)
         end
-        _release_derived!(b.data, Vr)
         _release_derived!(y, fy)
         return b
     end
@@ -1033,15 +1292,237 @@ Replace `b[1:n]` with `b[1:m] * U` where `(m, n) = size(U)`, `m == length(b)`, `
 Uses lazily allocated `b.buf` and ALWAYS copies back into `b.data[:, 1:n]` (no pointer swap).
 Leaves `length(b) == m` unchanged (callers overwrite `b[keep+1]` then call `shrink!`).
 """
+function _upload_small_mat!(dUbuf::AbstractMatrix{S}, H::Matrix{S}) where {S}
+    r, c = size(H)
+    vdU = vec(dUbuf)
+    vdUv = view(vdU, 1:(r * c))
+    dM = reshape(vdUv, r, c)
+    copyto!(dM, H)
+    return dM, vdU, vdUv
+end
+
+function _release_small_mat!(dUbuf, dM, vdU, vdUv)
+    _release_derived!(vdUv, dM)
+    _release_derived!(vdU, vdUv)
+    _release_derived!(dUbuf, vdU)
+    return nothing
+end
+
+# Bounded-scratch in-place `V[:, 1:n] <- V[:, 1:m] * U` (`n <= m == b.k`) for chunked
+# `StridedBasis` using only one chunk-sized scratch buffer `b.buf` (`n_rows × c`).
+# Factors `U = Q * [R; 0]` on host via `LAPACK.geqrf!`, applies `Q` via panel-blocked
+# Householder (`LAPACK.larft!`, panel width `p <= c`) and then `R` (upper triangular)
+# in reverse chunk order.
+function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatrix) where {S, M}
+    m, n = size(U)
+    c = b.chunk_cols
+    is_dev = _is_device_matrix(b.data)
+    if m <= c
+        # All active columns reside in chunk 1: single GEMM into the 1-chunk scratch `buf`.
+        ch = @inbounds b.chunks[1]
+        buf = _ensure_buf!(b)
+        Vsrc = view(ch, :, 1:m)
+        Bdst = view(buf, :, 1:n)
+        if eltype(U) !== S || (is_dev && !_is_device_matrix(U))
+            dUbuf = _ensure_dUbuf!(b)
+            if is_dev
+                vdU = vec(dUbuf)
+                vdUv = view(vdU, 1:(m * n))
+                Us = reshape(vdUv, m, n)
+                if !_is_device_matrix(U)
+                    _copy_host_mat_to_dev!(Us, U, _ensure_hUbuf!(b))
+                else
+                    Us .= U
+                end
+                mul!(Bdst, Vsrc, Us)
+                _release_small_mat!(dUbuf, Us, vdU, vdUv)
+            else
+                Us = view(dUbuf, 1:m, 1:n)
+                @inbounds for j in 1:n, i in 1:m
+                    Us[i, j] = convert(S, U[i, j])
+                end
+                mul!(Bdst, Vsrc, Us)
+                _release_derived!(dUbuf, Us)
+            end
+        else
+            mul!(Bdst, Vsrc, U)
+        end
+        Vdst = view(ch, :, 1:n)
+        copyto!(Vdst, Bdst)
+        _release_derived!(ch, Vdst)
+        _release_derived!(buf, Bdst)
+        _release_derived!(ch, Vsrc)
+        return b
+    end
+    if !(S <: LinearAlgebra.BlasFloat)
+        return _generic_basistransform!(b, U)
+    end
+    Fmat = Matrix{S}(undef, m, n)
+    if _is_device_matrix(U)
+        Uh = Array(U)
+        @inbounds for j in 1:n, i in 1:m
+            Fmat[i, j] = convert(S, Uh[i, j])
+        end
+    else
+        @inbounds for j in 1:n, i in 1:m
+            Fmat[i, j] = convert(S, U[i, j])
+        end
+    end
+    _, tau = LinearAlgebra.LAPACK.geqrf!(Fmat)
+    buf = _ensure_buf!(b)
+    dUbuf = is_dev ? _ensure_dUbuf!(b) : nothing
+
+    # Step 1: apply Q = H_1 ... H_n on the right in panels of width p <= c.
+    # For each panel j0:j1, H_{j0}...H_{j1} = I - Vpanel * Tpanel * Vpanel'.
+    # Thus V[:, j0:m] <- V[:, j0:m] - (V[:, j0:m] * Vpanel) * (Tpanel * Vpanel').
+    j0 = 1
+    while j0 <= n
+        j1 = min(j0 + c - 1, n)
+        p = j1 - j0 + 1
+        tau_sub = tau[j0:j1]
+        if !all(iszero, tau_sub)
+            len = m - j0 + 1
+            Vpanel = zeros(S, len, p)
+            @inbounds for jj in 1:p
+                Vpanel[jj, jj] = one(S)
+                for ii in (jj + 1):len
+                    Vpanel[ii, jj] = Fmat[j0 + ii - 1, j0 + jj - 1]
+                end
+            end
+            Tpanel = zeros(S, p, p)
+            @inbounds for jj in 1:p
+                tj = tau_sub[jj]
+                Tpanel[jj, jj] = tj
+                if !iszero(tj) && jj > 1
+                    # Forward columnwise compact WY: T[1:jj-1, jj] = -tj * T[1:jj-1, 1:jj-1] * (V[:, 1:jj-1]' * V[:, jj])
+                    for ii in 1:(jj - 1)
+                        acc = zero(S)
+                        for rr in jj:len
+                            acc += conj(Vpanel[rr, ii]) * Vpanel[rr, jj]
+                        end
+                        Tpanel[ii, jj] = -tj * acc
+                    end
+                    for ii in 1:(jj - 1)
+                        s_acc = Tpanel[ii, ii] * Tpanel[ii, jj]
+                        for kk in (ii + 1):(jj - 1)
+                            s_acc += Tpanel[ii, kk] * Tpanel[kk, jj]
+                        end
+                        Tpanel[ii, jj] = s_acc
+                    end
+                end
+            end
+            TVh = Matrix{S}(LinearAlgebra.UpperTriangular(Tpanel) * Vpanel')
+            W = view(buf, :, 1:p)
+            ci_lo = fld(j0 - 1, c) + 1
+            ci_hi = fld(m - 1, c) + 1
+            if is_dev
+                dVp, vdU1, vdUv1 = _upload_small_mat!(dUbuf::M, Vpanel)
+                for ci in ci_lo:ci_hi
+                    ch = @inbounds b.chunks[ci]
+                    loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), j0, m)
+                    Vc = view(ch, :, loc_r)
+                    Vp_c = view(dVp, out_r, :)
+                    mul!(W, Vc, Vp_c, one(S), ci == ci_lo ? false : one(S))
+                    _release_derived!(ch, Vc)
+                end
+                _release_small_mat!(dUbuf, dVp, vdU1, vdUv1)
+                dTVh, vdU2, vdUv2 = _upload_small_mat!(dUbuf::M, TVh)
+                for ci in ci_lo:ci_hi
+                    ch = @inbounds b.chunks[ci]
+                    loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), j0, m)
+                    Vc = view(ch, :, loc_r)
+                    TVh_c = view(dTVh, :, out_r)
+                    mul!(Vc, W, TVh_c, -one(S), one(S))
+                    _release_derived!(dTVh, TVh_c)
+                    _release_derived!(ch, Vc)
+                end
+                _release_small_mat!(dUbuf, dTVh, vdU2, vdUv2)
+            else
+                for ci in ci_lo:ci_hi
+                    ch = @inbounds b.chunks[ci]
+                    loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), j0, m)
+                    Vc = view(ch, :, loc_r)
+                    mul!(W, Vc, view(Vpanel, out_r, :), one(S), ci == ci_lo ? false : one(S))
+                    _release_derived!(ch, Vc)
+                end
+                for ci in ci_lo:ci_hi
+                    ch = @inbounds b.chunks[ci]
+                    loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), j0, m)
+                    Vc = view(ch, :, loc_r)
+                    mul!(Vc, W, view(TVh, :, out_r), -one(S), one(S))
+                    _release_derived!(ch, Vc)
+                end
+            end
+            _release_derived!(buf, W)
+        end
+        j0 = j1 + 1
+    end
+
+    # Step 2: apply upper-triangular R = triu(Fmat[1:n, 1:n]) in reverse chunk order.
+    Rmat = LinearAlgebra.triu(Fmat[1:n, 1:n])
+    ci_max = fld(n - 1, c) + 1
+    if is_dev
+        dR, vdUr, vdUvr = _upload_small_mat!(dUbuf::M, Rmat)
+        for ci_out in ci_max:-1:1
+            ch_out = @inbounds b.chunks[ci_out]
+            out_glo = (ci_out - 1) * c + 1
+            out_ghi = min(n, out_glo + size(ch_out, 2) - 1)
+            w_out = out_ghi - out_glo + 1
+            W = view(buf, :, 1:w_out)
+            for ci_in in 1:ci_out
+                ch_in = @inbounds b.chunks[ci_in]
+                in_glo = (ci_in - 1) * c + 1
+                in_ghi = min(out_ghi, in_glo + size(ch_in, 2) - 1)
+                w_in = in_ghi - in_glo + 1
+                Vin = view(ch_in, :, 1:w_in)
+                Rblk = view(dR, in_glo:in_ghi, out_glo:out_ghi)
+                mul!(W, Vin, Rblk, one(S), ci_in == 1 ? false : one(S))
+                _release_derived!(ch_in, Vin)
+            end
+            Vout = view(ch_out, :, 1:w_out)
+            copyto!(Vout, W)
+            _release_derived!(ch_out, Vout)
+            _release_derived!(buf, W)
+        end
+        _release_small_mat!(dUbuf, dR, vdUr, vdUvr)
+    else
+        for ci_out in ci_max:-1:1
+            ch_out = @inbounds b.chunks[ci_out]
+            out_glo = (ci_out - 1) * c + 1
+            out_ghi = min(n, out_glo + size(ch_out, 2) - 1)
+            w_out = out_ghi - out_glo + 1
+            W = view(buf, :, 1:w_out)
+            for ci_in in 1:ci_out
+                ch_in = @inbounds b.chunks[ci_in]
+                in_glo = (ci_in - 1) * c + 1
+                in_ghi = min(out_ghi, in_glo + size(ch_in, 2) - 1)
+                w_in = in_ghi - in_glo + 1
+                Vin = view(ch_in, :, 1:w_in)
+                Rblk = view(Rmat, in_glo:in_ghi, out_glo:out_ghi)
+                mul!(W, Vin, Rblk, one(S), ci_in == 1 ? false : one(S))
+                _release_derived!(ch_in, Vin)
+            end
+            Vout = view(ch_out, :, 1:w_out)
+            copyto!(Vout, W)
+            _release_derived!(ch_out, Vout)
+            _release_derived!(buf, W)
+        end
+    end
+    return b
+end
+
 function basistransform!(b::StridedBasis{<:Any, S}, U::AbstractMatrix) where {S}
     m, n = size(U)
     m == b.k || throw(DimensionMismatch("size(U, 1) = $m != length(b) = $(b.k)"))
     n <= m || throw(DimensionMismatch("size(U, 2) = $n > size(U, 1) = $m"))
     n == 0 && return b
+    if eltype(U) !== S && promote_type(S, eltype(U)) !== S
+        return _generic_basistransform!(b, U)
+    end
+    if _is_chunked(b)
+        return _basistransform_chunked!(b, U)
+    end
     if eltype(U) !== S
-        if promote_type(S, eltype(U)) !== S
-            return _generic_basistransform!(b, U)
-        end
         # Real U on complex basis (e.g. Hermitian Lanczos restarts): convert U into lazy
         # S-typed (maxdim, maxdim) scratch and stay on the BLAS-3 mul! fast path.
         buf = _ensure_buf!(b)
@@ -1127,8 +1608,10 @@ end
 
 function LinearAlgebra.rmul!(b::StridedBasis, G::Givens)
     @boundscheck (1 <= G.i1 <= b.k && 1 <= G.i2 <= b.k) || throw(BoundsError(b, (G.i1, G.i2)))
-    q1 = view(b.data, :, G.i1)
-    q2 = view(b.data, :, G.i2)
+    m1, l1 = _col_chunk_and_loc(b, Int(G.i1))
+    m2, l2 = _col_chunk_and_loc(b, Int(G.i2))
+    q1 = view(m1, :, l1)
+    q2 = view(m2, :, l2)
     c = G.c
     s = G.s
     if !_is_device_matrix(b.data)
@@ -1142,15 +1625,22 @@ function LinearAlgebra.rmul!(b::StridedBasis, G::Givens)
         @. q2 = s * q1 + c * q2
         copyto!(q1, tmp)
     end
-    _release_derived!(b.data, q2)
-    _release_derived!(b.data, q1)
+    _release_derived!(m2, q2)
+    _release_derived!(m1, q1)
     return b
 end
 
 @inline copies_on_push(::Type{<:StridedBasis}) = true
 
-@inline function _release_basis_storage!(::StridedBasis, data::AbstractMatrix)
-    release!(data)
+@inline function _release_basis_storage!(b::StridedBasis, data::AbstractMatrix)
+    if b.chunk_cols > 0
+        for ch in b.chunks
+            release!(ch)
+        end
+        empty!(b.chunks)
+    else
+        release!(data)
+    end
     return nothing
 end
 
@@ -1211,34 +1701,37 @@ function _mgs_pass!(
     w = b.weights
     if w === nothing
         @inbounds for j in 1:k
-            qj = view(b.data, :, j)
+            mat, loc = _col_chunk_and_loc(b, j)
+            qj = view(mat, :, loc)
             s = dot(qj, vflat)
             if !_is_device_matrix(b.data)
                 _axpy_col!(vflat, -s, qj)
             else
                 axpy!(-s, qj, vflat)
             end
-            _release_derived!(b.data, qj)
+            _release_derived!(mat, qj)
             x[j] = accumulate ? x[j] + s : s
         end
     elseif !_is_device_matrix(b.data)
         # Fused single-pass weighted MGS on CPU (no wbuf traffic — R-NUM NB).
         @inbounds for j in 1:k
-            qj = view(b.data, :, j)
+            mat, loc = _col_chunk_and_loc(b, j)
+            qj = view(mat, :, loc)
             s = _weighted_dot(qj, w, vflat)
             _axpy_col!(vflat, -s, qj)
-            _release_derived!(b.data, qj)
+            _release_derived!(mat, qj)
             x[j] = accumulate ? x[j] + s : s
         end
     else
         # Device weighted MGS using wbuf (no scalar indexing).
         wb = _ensure_wbuf!(b)
         @inbounds for j in 1:k
-            qj = view(b.data, :, j)
+            mat, loc = _col_chunk_and_loc(b, j)
+            qj = view(mat, :, loc)
             wb .= w .* vflat
             s = dot(qj, wb)
             axpy!(-s, qj, vflat)
-            _release_derived!(b.data, qj)
+            _release_derived!(mat, qj)
             x[j] = accumulate ? x[j] + s : s
         end
     end
@@ -1436,19 +1929,52 @@ function block_reorthogonalize!(R::Block{T}, V::StridedBasis{T, S}) where {T, S}
         _release_derived!(Rm, dst)
         _release_derived!(rj, frj)
     end
-    Vk = view(V.data, :, 1:k)
     H = similar(V.data, S, k, p)
-    if V.weights === nothing
-        mul!(H, Vk', Rm)
-        mul!(Rm, Vk, H, -one(S), one(S))
+    if _is_chunked(V)
+        c = V.chunk_cols
+        ci_hi = fld(k - 1, c) + 1
+        target = if V.weights === nothing
+            Rm
+        else
+            WRm = similar(V.data, S, n, p)
+            WRm .= V.weights .* Rm
+            WRm
+        end
+        for ci in 1:ci_hi
+            ch = @inbounds V.chunks[ci]
+            g_lo = (ci - 1) * c + 1
+            g_hi = min(k, g_lo + size(ch, 2) - 1)
+            w_c = g_hi - g_lo + 1
+            Vc = view(ch, :, 1:w_c)
+            Hc = view(H, g_lo:g_hi, :)
+            mul!(Hc, Vc', target)
+            _release_derived!(ch, Vc)
+        end
+        V.weights !== nothing && release!(target)
+        for ci in 1:ci_hi
+            ch = @inbounds V.chunks[ci]
+            g_lo = (ci - 1) * c + 1
+            g_hi = min(k, g_lo + size(ch, 2) - 1)
+            w_c = g_hi - g_lo + 1
+            Vc = view(ch, :, 1:w_c)
+            Hc = view(H, g_lo:g_hi, :)
+            mul!(Rm, Vc, Hc, -one(S), one(S))
+            _release_derived!(ch, Vc)
+        end
     else
-        WRm = similar(V.data, S, n, p)
-        WRm .= V.weights .* Rm
-        mul!(H, Vk', WRm)
-        mul!(Rm, Vk, H, -one(S), one(S))
-        release!(WRm)
+        Vk = view(V.data, :, 1:k)
+        if V.weights === nothing
+            mul!(H, Vk', Rm)
+            mul!(Rm, Vk, H, -one(S), one(S))
+        else
+            WRm = similar(V.data, S, n, p)
+            WRm .= V.weights .* Rm
+            mul!(H, Vk', WRm)
+            mul!(Rm, Vk, H, -one(S), one(S))
+            release!(WRm)
+        end
+        _release_derived!(V.data, Vk)
     end
-    _release_derived!(V.data, Vk)
     release!(H)
     @inbounds for j in 1:p
         rj = R[j]

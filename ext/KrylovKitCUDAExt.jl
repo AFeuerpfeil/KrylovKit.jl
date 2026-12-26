@@ -122,15 +122,10 @@ function KrylovKit._release_derived!(parent::CuArray, child::CuArray)
     return nothing
 end
 
-function KrylovKit._release_basis_storage!(b::KrylovKit.StridedBasis, data::CuMatrix)
-    # `b.colvecs` holds `maxdim` derived views sharing `data.data` (DataRef), keeping
-    # `rc == 1 + maxdim`. Freeing `data` alone only decrements `rc` by 1 and leaks the
-    # DeviceMemory until GC! Free each owned column view via `_release_colview!` first
-    # (allowing wrapped types such as CuTensorMap to release their inner view), then free
-    # `data` itself once `rc` drops to 1. Dispatched on `data::CuMatrix` rather than a
-    # UnionAll `StridedBasis` signature to avoid subtyping traps against core `release_basis!`.
+function _release_matrix_colviews!(data::CuMatrix, colvecs, lo::Int, hi::Int)
     d_rc = data.data.rc
-    for c in b.colvecs
+    @inbounds for i in lo:hi
+        c = colvecs[i]
         if c isa CuArray
             c.data.rc === d_rc && KrylovKit._release_colview!(c)
         else
@@ -138,6 +133,30 @@ function KrylovKit._release_basis_storage!(b::KrylovKit.StridedBasis, data::CuMa
         end
     end
     _free_owned_cuarray!(data)
+    return nothing
+end
+
+function KrylovKit._release_basis_storage!(b::KrylovKit.StridedBasis, data::CuMatrix)
+    # `b.colvecs` holds derived views sharing each backing matrix's `DataRef`, keeping
+    # `rc == 1 + ncols`. Freeing the matrix alone only decrements `rc` by 1 and leaks the
+    # DeviceMemory until GC! Free each owned column view via `_release_colview!` first
+    # (allowing wrapped types such as CuTensorMap to release their inner view), then free
+    # the backing matrix itself once `rc` drops to 1. Dispatched on `data::CuMatrix` rather
+    # than a UnionAll `StridedBasis` signature to avoid subtyping traps against core `release_basis!`.
+    if b.chunk_cols > 0
+        c = b.chunk_cols
+        ncv = length(b.colvecs)
+        for ci in eachindex(b.chunks)
+            ch = @inbounds b.chunks[ci]
+            lo = (ci - 1) * c + 1
+            hi = min(ncv, lo + size(ch, 2) - 1)
+            _release_matrix_colviews!(ch, b.colvecs, lo, hi)
+        end
+        empty!(b.chunks)
+        _free_owned_cuarray!(data)
+    else
+        _release_matrix_colviews!(data, b.colvecs, 1, length(b.colvecs))
+    end
     return nothing
 end
 

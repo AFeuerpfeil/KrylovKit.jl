@@ -632,3 +632,162 @@ end
     @test pf5 <= pf1 + 1.5
     @test ao5 < af5
 end
+
+@testset "GPU StridedBasis chunked layout (lazy, bounded buf, eager release, parity)" begin
+    rng = MersenneTwister(321)
+
+    # 1. Lazy allocation, reuse across restarts, bounded buf, eager VRAM release without GC
+    CUDA.synchronize(); GC.gc(); CUDA.reclaim(); CUDA.synchronize()
+    n_big = 2_000_000 # 8 MiB per Float32 vector
+    v_bytes = n_big * sizeof(Float32)
+    maxdim = 10
+    for c in (1, 2, 3)
+        proto = CUDA.zeros(Float32, n_big)
+        CUDA.synchronize()
+        mem0 = CUDA.used_memory()
+        b = allocate_basis(StridedBasisSpec(; chunk_cols = c), proto, maxdim)
+        @test isempty(b.chunks) && isempty(b.colvecs) && size(b.data) == (n_big, 0)
+        CUDA.synchronize()
+        @test CUDA.used_memory() - mem0 < v_bytes
+
+        # Push one vector: only first chunk allocated
+        push!(b, proto)
+        @test length(b.chunks) == 1 && size(b.chunks[1]) == (n_big, min(c, maxdim))
+        for _ in 2:maxdim
+            push!(b, proto)
+        end
+        @test length(b.chunks) == cld(maxdim, c)
+        @test all(ch -> sizeof(ch) <= c * v_bytes, b.chunks)
+        orig_chunks = copy(b.chunks)
+
+        # Logical shrink retains chunks and reuses them
+        KrylovKit.truncate!(b, 2)
+        @test length(b) == 2 && length(b.chunks) == cld(maxdim, c)
+        for _ in 3:maxdim
+            push!(b, proto)
+        end
+        @test all(i -> b.chunks[i] === orig_chunks[i], eachindex(b.chunks))
+
+        # basistransform! allocates at most 1 chunk-sized buf
+        U = Matrix(qr(randn(rng, Float32, maxdim, 4)).Q)
+        KrylovKit.basistransform!(b, U)
+        @test b.buf !== nothing && size(b.buf) == (n_big, min(c, maxdim))
+        @test sizeof(b.buf) <= c * v_bytes
+
+        CUDA.synchronize()
+        mem_full = CUDA.used_memory()
+        KrylovKit.release_basis!(b)
+        KrylovKit.release_basis!(b) # idempotent
+        CUDA.synchronize()
+        mem_after = CUDA.used_memory()
+        @test isempty(b.chunks) && isempty(b.colvecs) && b.buf === nothing && b.k == 0
+        # All maxdim + c columns (~(maxdim + c) * v_bytes) returned immediately without GC
+        @test mem_full - mem_after >= (maxdim + min(c, maxdim) - 1) * v_bytes
+        CUDA.unsafe_free!(proto)
+    end
+
+    # 2. Kernels & basistransform! (F32, F64, C64; host & device U; real U on complex basis)
+    n = 64
+    k = 9
+    for T in (Float32, Float64, ComplexF64)
+        tol = T === Float32 ? 1.0f-4 : 1.0e-12
+        Qh = randn(rng, T, n, k)
+        for c in (1, 2, 3)
+            b = allocate_basis(StridedBasisSpec(; chunk_cols = c), CUDA.zeros(T, n), 12)
+            for j in 1:k
+                push!(b, CuArray(Qh[:, j]))
+            end
+            xh = randn(rng, T, n)
+            xd = CuArray(xh)
+            ch = randn(rng, T, k)
+
+            yh = zeros(T, k)
+            KrylovKit.project!!(yh, b, xd)
+            @test yh ≈ Qh' * xh rtol = tol atol = tol
+
+            yh_sub = zeros(T, 5)
+            KrylovKit.project!!(yh_sub, b, xd, T(1.5), T(0.0), 3:7)
+            @test yh_sub ≈ T(1.5) * (Qh[:, 3:7]' * xh) rtol = tol atol = tol
+
+            ud = CUDA.zeros(T, n)
+            KrylovKit.unproject!!(ud, b, ch, T(0.8), false)
+            @test Array(ud) ≈ T(0.8) * (Qh * ch) rtol = tol atol = tol
+
+            for n_out in (k, 5, 1)
+                Uh = randn(rng, T, k, n_out)
+                bt = KrylovKit.copy_basis(b)
+                KrylovKit.basistransform!(bt, Uh)
+                @test size(bt.buf, 2) == c
+                mat = hcat([Array(bt[j]) for j in 1:n_out]...)
+                @test mat ≈ Qh * Uh rtol = tol atol = tol
+                KrylovKit.release_basis!(bt)
+
+                bt_d = KrylovKit.copy_basis(b)
+                KrylovKit.basistransform!(bt_d, CuArray(Uh))
+                mat_d = hcat([Array(bt_d[j]) for j in 1:n_out]...)
+                @test mat_d ≈ Qh * Uh rtol = tol atol = tol
+                KrylovKit.release_basis!(bt_d)
+            end
+            if T <: Complex
+                Urh = randn(rng, real(T), k, 4)
+                bt = KrylovKit.copy_basis(b)
+                KrylovKit.basistransform!(bt, Urh)
+                mat = hcat([Array(bt[j]) for j in 1:4]...)
+                @test mat ≈ Qh * Urh rtol = tol atol = tol
+                KrylovKit.release_basis!(bt)
+            end
+
+            # rank1update! with β = 0 over NaN
+            bn = allocate_basis(StridedBasisSpec(; chunk_cols = c), CUDA.zeros(T, n), k)
+            for _ in 1:k
+                push!(bn, CUDA.fill(T(NaN), n))
+            end
+            KrylovKit.rank1update!(bn, xd, ch, T(0.6), false)
+            @test hcat([Array(bn[j]) for j in 1:k]...) ≈ T(0.6) * (xh * ch') rtol = tol atol = tol
+            KrylovKit.release_basis!(bn)
+
+            # Givens cross-chunk
+            bg = KrylovKit.copy_basis(b)
+            G = LinearAlgebra.Givens{T}(1, k, real(T)(0.6), T <: Complex ? T(0.48 + 0.64im) : T(0.8))
+            rmul!(bg, G)
+            @test Array(bg[1]) ≈ G.c * Qh[:, 1] - conj(G.s) * Qh[:, k] rtol = tol atol = tol
+            @test Array(bg[k]) ≈ G.s * Qh[:, 1] + G.c * Qh[:, k] rtol = tol atol = tol
+            KrylovKit.release_basis!(bg)
+
+            KrylovKit.release_basis!(b)
+        end
+    end
+
+    # 3. Solver parity vs contiguous StridedBasisSpec() with restarts (F32, F64, C64)
+    m = 64
+    for T in (Float32, Float64, ComplexF64)
+        rtol = T === Float32 ? 1.0f-3 : 1.0e-12
+        stol = T === Float32 ? 1.0f-6 : 1.0e-13
+        Bh = randn(rng, T, m, m) / sqrt(T(m))
+        Asym_d = CuArray((Bh + Bh') / 2 + T(5.0) * I)
+        Ans_d = CuArray(Bh + T(4.0) * I)
+        v0_d = CuArray(randn(rng, T, m))
+        rhs_d = CuArray(randn(rng, T, m))
+
+        s0 = StridedBasisSpec()
+        d_l0, _, i_l0 = eigsolve(Asym_d, v0_d, 3, :SR, Lanczos(; krylovdim = 10, maxiter = 60, tol = stol, verbosity = SILENT_LEVEL, basis = s0))
+        d_a0, _, i_a0 = eigsolve(Ans_d, v0_d, 3, :LR, Arnoldi(; krylovdim = 12, maxiter = 60, tol = stol, verbosity = SILENT_LEVEL, basis = s0))
+        x_g0, i_g0 = linsolve(Ans_d, rhs_d, zero(rhs_d), GMRES(; krylovdim = 8, maxiter = 60, tol = stol, verbosity = SILENT_LEVEL, basis = s0))
+        @test i_l0.converged >= 3 && i_a0.converged >= 3 && i_g0.converged == 1
+
+        for c in (1, 2, 3)
+            sc = StridedBasisSpec(; chunk_cols = c)
+            d_lc, _, i_lc = eigsolve(Asym_d, v0_d, 3, :SR, Lanczos(; krylovdim = 10, maxiter = 60, tol = stol, verbosity = SILENT_LEVEL, basis = sc))
+            @test i_lc.converged >= 3
+            @test isapprox(d_lc[1:3], d_l0[1:3]; rtol, atol = rtol)
+
+            d_ac, _, i_ac = eigsolve(Ans_d, v0_d, 3, :LR, Arnoldi(; krylovdim = 12, maxiter = 60, tol = stol, verbosity = SILENT_LEVEL, basis = sc))
+            @test i_ac.converged >= 3
+            @test isapprox(d_ac[1:3], d_a0[1:3]; rtol, atol = rtol)
+
+            x_gc, i_gc = linsolve(Ans_d, rhs_d, zero(rhs_d), GMRES(; krylovdim = 8, maxiter = 60, tol = stol, verbosity = SILENT_LEVEL, basis = sc))
+            @test i_gc.converged == 1
+            @test isapprox(Array(x_gc), Array(x_g0); rtol, atol = rtol)
+        end
+    end
+end
