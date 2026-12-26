@@ -535,6 +535,9 @@ end
     function _reset_pool_high!()
         CUDA.synchronize()
         GC.gc(true)
+        yield()
+        CUDA.reclaim()
+        CUDA.synchronize()
         attr_mod.attribute!(pool, attr_high, UInt64(0))
         return nothing
     end
@@ -572,4 +575,60 @@ end
         @test 0.8 <= slope_8_12 <= 1.25
         @test 0.8 <= slope_4_12 <= 1.25
     end
+end
+
+@testset "GPU GMRES vector reuse: peak non-increasing & fewer allocations" begin
+    n_r = 1_000_000 # 4 MiB per Float32 vector
+    v_bytes = n_r * sizeof(Float32)
+    # Condition number ~100 so GMRES runs full K-step restarts without early/false convergence
+    d0_d = CuArray(Float32.(0.1f0 .+ 10.0f0 .* (Float32.(1:n_r) ./ Float32(n_r))))
+    D_d = Diagonal(d0_d)
+    f_op = x -> d0_d .* x
+    b_r = CUDA.randn(Float32, n_r)
+    x0_r = CUDA.zeros(Float32, n_r)
+    K = 8
+
+    dev = CUDA.device()
+    pool = CUDA.memory_pool(dev)
+    attr_mod = isdefined(CUDA, :CU_MEMPOOL_ATTR_USED_MEM_HIGH) ? CUDA : CUDA.CUDACore
+    attr_high = attr_mod.CU_MEMPOOL_ATTR_USED_MEM_HIGH
+    attr_curr = attr_mod.CU_MEMPOOL_ATTR_USED_MEM_CURRENT
+
+    function _measure_gmres(op, bspec, maxiter)
+        alg = GMRES(; krylovdim = K, maxiter = maxiter, tol = 1.0f-12, basis = bspec, verbosity = SILENT_LEVEL)
+        sw, iw = linsolve(op, b_r, x0_r, alg)
+        KrylovKit.release!(sw); KrylovKit.release!(iw.residual)
+        CUDA.synchronize(); GC.gc(true); yield(); CUDA.reclaim(); CUDA.synchronize()
+        attr_mod.attribute!(pool, attr_high, UInt64(0))
+        base_mem = attr_mod.attribute(UInt64, pool, attr_curr)
+        st = CUDA.@timed linsolve(op, b_r, x0_r, alg)
+        CUDA.synchronize()
+        hi = attr_mod.attribute(UInt64, pool, attr_high)
+        sol, info = st.value
+        peak_v = (Float64(hi) - Float64(base_mem)) / Float64(v_bytes)
+        alloc_v = Float64(st.gpu_bytes) / Float64(v_bytes)
+        KrylovKit.release!(sol); KrylovKit.release!(info.residual)
+        return peak_v, alloc_v, info.numiter
+    end
+
+    # Diagonal (AbstractMatrix -> in-place mul!): OrthonormalBasis & StridedBasis
+    po1, ao1, _ = _measure_gmres(D_d, OrthonormalBasisSpec(), 1)
+    po5, ao5, nio = _measure_gmres(D_d, OrthonormalBasisSpec(), 5)
+    @test nio == 5
+    @test po5 <= po1 + 1.5
+    @test (ao5 - ao1) / 4.0 < 2.0
+
+    ps1, as1, _ = _measure_gmres(D_d, StridedBasisSpec(), 1)
+    ps5, as5, nis = _measure_gmres(D_d, StridedBasisSpec(), 5)
+    @test nis == 5
+    # maxiter > 1 allocates lazy 1v `wbuf` for Givens rotations + 1v restart `r` vs maxiter == 1
+    @test ps5 <= ps1 + 2.5
+    @test (as5 - as1) / 4.0 < 3.0
+
+    # Function operator: pool is NOT retained on GPU, so peak across 5 restarts stays bounded
+    pf1, _, _ = _measure_gmres(f_op, OrthonormalBasisSpec(), 1)
+    pf5, af5, nif = _measure_gmres(f_op, OrthonormalBasisSpec(), 5)
+    @test nif == 5
+    @test pf5 <= pf1 + 1.5
+    @test ao5 < af5
 end

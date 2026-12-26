@@ -148,17 +148,78 @@ _use_multithreaded_array_kernel(::Type{<:Basis}, ::Type) = false
     return false
 end
 
+@inline function _vec_contains_ref_range(vs::AbstractVector, stop::Int, x)
+    @inbounds for i in 1:stop
+        vs[i] === x && return true
+    end
+    return false
+end
+
 @inline _basis_contains_ref(b::OrthonormalBasis, x) = _vec_contains_ref(b.basis, x)
 @inline _basis_contains_ref(::B, _) where {B <: Basis} = !copies_on_push(B)
 
-@inline function _replace_slot!(b::OrthonormalBasis, i::Int, v)
+# Solve-local vector recycling pool helpers.
+# Invariant: every element in `pool::Vector{T}` is KrylovKit-owned, not yet passed to
+# `release!`, distinct from all other entries in `pool`, and disjoint from caller inputs,
+# returned values, and live basis/residual slots.
+@inline function _pool_release!(::Nothing, x, ::Int = typemax(Int))
+    release!(x)
+    return nothing
+end
+@inline function _pool_release!(
+        pool::Vector{T}, x::T, maxsize::Int = typemax(Int)
+    ) where {T}
+    if _vec_contains_ref(pool, x)
+        return nothing
+    elseif length(pool) < maxsize
+        push!(pool, x)
+    else
+        release!(x)
+    end
+    return nothing
+end
+@inline function _pool_release!(pool::Vector, x, maxsize::Int = typemax(Int))
+    release!(x)
+    return nothing
+end
+
+@inline _pool_drain!(::Nothing) = nothing
+@inline function _pool_drain!(pool::Vector)
+    @inbounds for i in eachindex(pool)
+        release!(pool[i])
+    end
+    empty!(pool)
+    return nothing
+end
+
+@inline function _replace_slot!(
+        b::OrthonormalBasis, i::Int, v, pool = nothing, maxsize::Int = typemax(Int)
+    )
     old = b.basis[i]
     b.basis[i] = v
-    old !== v && release!(old)
+    old !== v && _pool_release!(pool, old, maxsize)
     return b
 end
-@inline function _replace_slot!(b::Basis, i::Int, v)
+@inline function _replace_slot!(
+        b::Basis, i::Int, v, pool = nothing, maxsize::Int = typemax(Int)
+    )
     b[i] = v
+    return b
+end
+
+@inline _truncate!(b::Basis, k::Int, ::Any, ::Int) = truncate!(b, k)
+@inline _truncate!(b::OrthonormalBasis, k::Int, ::Nothing, ::Int) = truncate!(b, k)
+function _truncate!(b::OrthonormalBasis, k::Int, pool::Vector, maxsize::Int)
+    len = length(b)
+    if len > k
+        @inbounds for i in (k + 1):len
+            v = b.basis[i]
+            if !_vec_contains_ref_range(b.basis, k, v)
+                _pool_release!(pool, v, maxsize)
+            end
+        end
+        resize!(b.basis, k)
+    end
     return b
 end
 
@@ -452,16 +513,33 @@ Supports rectangular `U` of size `(m, n)` with `m == length(b)` and `n <= m`, an
 `length(b) == m` unchanged (slots `n+1:m` may hold stale data until overwritten before
 shrinking).
 """
-function basistransform!(b::Basis{T}, U::AbstractMatrix) where {T} # U should be unitary or isometric
+basistransform!(b::Basis, U::AbstractMatrix) = _basistransform_generic!(b, U, nothing, 0)
+@inline _basistransform!(b::Basis, U::AbstractMatrix, pool, pool_cap::Int) = basistransform!(b, U)
+@inline function _basistransform!(b::OrthonormalBasis, U::AbstractMatrix, pool, pool_cap::Int)
+    return _basistransform_generic!(b, U, pool, pool_cap)
+end
+
+function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap::Int) where {T} # U should be unitary or isometric
     m, n = size(U)
     m == length(b) || throw(DimensionMismatch())
     n == 0 && return b
     if _use_multithreaded_array_kernel(typeof(b), T)
-        return basistransform_linear_multithreaded!(b, U)
+        return _basistransform_linear_multithreaded!(b, U, pool, pool_cap)
     end
 
-    let b2 = [zerovector(b[1]) for j in 1:n]
+    use_pool = pool isa Vector && b isa OrthonormalBasis
+    b2 = if use_pool
+        buf = Vector{T}(undef, n)
+        @inbounds for j in 1:n
+            buf[j] = isempty(pool) ? zerovector(b[1]) : pop!(pool)
+        end
+        buf
+    else
+        [zerovector(b[1]) for j in 1:n]
+    end
+    let b2 = b2
         if is_threadsafe_basis(b) && get_num_threads() > 1
+            orig = use_pool ? copy(b2) : b2
             @sync for J in splitrange(1:n, get_num_threads())
                 Threads.@spawn for j in $J
                     b2[j] = scale!!(b2[j], b[1], U[1, j])
@@ -470,16 +548,28 @@ function basistransform!(b::Basis{T}, U::AbstractMatrix) where {T} # U should be
                     end
                 end
             end
+            if use_pool
+                for j in 1:n
+                    b2[j] !== orig[j] && _pool_release!(pool, orig[j], pool_cap)
+                end
+            end
         else
             for j in 1:n
-                b2[j] = scale!!(b2[j], b[1], U[1, j])
+                v = b2[j]
+                v_new = scale!!(v, b[1], U[1, j])
+                use_pool && v_new !== v && _pool_release!(pool, v, pool_cap)
                 for i in 2:m
-                    b2[j] = add!!(b2[j], b[i], U[i, j])
+                    v_new = add!!(v_new, b[i], U[i, j])
                 end
+                b2[j] = v_new
             end
         end
         for j in 1:n
-            _replace_slot!(b, j, b2[j])
+            if use_pool
+                _replace_slot!(b, j, b2[j], pool, pool_cap)
+            else
+                _replace_slot!(b, j, b2[j])
+            end
         end
     end
     return b
@@ -487,13 +577,25 @@ end
 
 function basistransform_linear_multithreaded!(
         b::OrthonormalBasis{<:Array}, U::AbstractMatrix
+    )
+    return _basistransform_linear_multithreaded!(b, U, nothing, 0)
+end
+
+function _basistransform_linear_multithreaded!(
+        b::OrthonormalBasis{<:Array}, U::AbstractMatrix, pool, pool_cap::Int
     ) # U should be unitary or isometric
     m, n = size(U)
     m == length(b) || throw(DimensionMismatch())
     K = length(b[1])
 
+    use_pool = pool isa Vector
     blocksize = prevpow(2, max(1, div(BLOCKSIZE, m)))
-    let b2 = [similar(b[1]) for j in 1:n], K = K, m = m, n = n
+    b2 = if use_pool
+        [isempty(pool) ? similar(b[1]) : pop!(pool) for j in 1:n]
+    else
+        [similar(b[1]) for j in 1:n]
+    end
+    let b2 = b2, K = K, m = m, n = n
         @sync for II in splitrange(1:blocksize:K, get_num_threads())
             Threads.@spawn for I in $II
                 @inbounds for j in 1:n
@@ -512,7 +614,13 @@ function basistransform_linear_multithreaded!(
             end
         end
         for j in 1:n
-            b[j] = b2[j]
+            if use_pool
+                old = b.basis[j]
+                b.basis[j] = b2[j]
+                old !== b2[j] && _pool_release!(pool, old, pool_cap)
+            else
+                b[j] = b2[j]
+            end
         end
     end
     return b

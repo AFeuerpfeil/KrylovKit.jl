@@ -377,6 +377,30 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
     UU = fill(zero(eltype(fact)), krylovdim, krylovdim)
     ff = fill(zero(eltype(fact)), krylovdim)
 
+    # Solve-local vector recycling pool (never increases GPU peak memory):
+    # - When `A` supports in-place apply, pool up to `krylovdim` vectors on OrthonormalBasis
+    #   or 1 vector on copy-in bases (StridedBasis).
+    # - Otherwise, leave `pool = nothing` on reclaimable storage (GPU) so dead vectors return
+    #   to the mempool immediately; on CPU pool up to `krylovdim` vectors for `basistransform!`.
+    V0 = basis(fact)
+    VT = eltype(V0)
+    r0 = residual(fact)
+    inplace_op = _supports_inplace_apply(A, r0)
+    is_gpu_like = _releases_storage(r0)
+    if inplace_op && maxiter > 1
+        pool_cap = V0 isa OrthonormalBasis ? krylovdim : 1
+        pool = sizehint!(Vector{VT}(), pool_cap)
+    elseif inplace_op && copies_on_push(typeof(V0))
+        pool_cap = 1
+        pool = sizehint!(Vector{VT}(), 1)
+    elseif !is_gpu_like && maxiter > 1 && V0 isa OrthonormalBasis
+        pool_cap = krylovdim
+        pool = sizehint!(Vector{VT}(), pool_cap)
+    else
+        pool_cap = 0
+        pool = nothing
+    end
+
     # initialize storage
     K = length(fact) # == 1
     converged = 0
@@ -421,7 +445,7 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
             end
 
             if K < krylovdim # expand
-                fact = expand!(iter, fact; verbosity = alg.verbosity)
+                fact = expand!(iter, fact; verbosity = alg.verbosity, pool = pool, pool_cap = pool_cap)
                 numops += 1
             else # shrink
                 numiter == maxiter && break
@@ -449,18 +473,19 @@ function _schursolve(A, x₀, howmany::Int, which::Selector, alg::Arnoldi)
                 copy!(rayleighquotient(fact), H)
                 # Update the basis
                 B = basis(fact)
-                basistransform!(B, view(U, :, 1:keep))
+                _basistransform!(B, view(U, :, 1:keep), pool, pool_cap)
                 r = residual(fact)
                 r_scaled = scale!!(r, 1 / β)
-                _replace_slot!(B, keep + 1, r_scaled)
-                r_scaled !== r && !_basis_contains_ref(B, r_scaled) && release!(r_scaled)
-                # Everything is set up to shrink Arnoldi factorization (`shrink!` releases `r`)
-                fact = shrink!(fact, keep; verbosity = alg.verbosity)
+                _replace_slot!(B, keep + 1, r_scaled, pool, pool_cap)
+                r_scaled !== r && !_basis_contains_ref(B, r_scaled) && _pool_release!(pool, r_scaled, pool_cap)
+                # Everything is set up to shrink Arnoldi factorization (`shrink!` releases/pools `r`)
+                fact = shrink!(fact, keep; verbosity = alg.verbosity, pool = pool, pool_cap = pool_cap)
                 numiter += 1
             end
         end
         ok = true
     finally
+        _pool_drain!(pool)
         ok || _release_fact!(fact)
     end
     return T, U, fact, converged, numiter, numops

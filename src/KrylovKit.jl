@@ -261,6 +261,11 @@ const RealVec{V} = InnerProductVec{typeof(_realinner), V}
 RealVec(v) = InnerProductVec(v, _realinner)
 
 apply(A, x::RealVec) = RealVec(apply(A, x[]))
+@inline _supports_inplace_apply(A, x::RealVec) = _supports_inplace_apply(A, x[])
+@inline function _apply_inplace!(y::RealVec, A, x::RealVec)
+    res = _apply_inplace!(y[], A, x[])
+    return res === nothing ? nothing : RealVec(res)
+end
 
 apply_normal(f::Tuple{Any, Any}, x::RealVec) = RealVec(apply_normal(f, x[]))
 apply_adjoint(f::Tuple{Any, Any}, x::RealVec) = RealVec(apply_adjoint(f, x[]))

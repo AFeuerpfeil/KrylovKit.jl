@@ -952,3 +952,160 @@ end
         inf isa Tuple && foreach(ci -> _check_no_nan(ci.residual), inf)
     end
 end
+
+# Custom operator implementing _supports_inplace_apply / _apply_inplace! for reuse tests
+struct InplaceCountingOp{M}
+    A::M
+    inplace_calls::Base.RefValue{Int}
+    oop_calls::Base.RefValue{Int}
+    decline::Bool
+    return_fresh::Bool
+    poison_check::Bool
+end
+InplaceCountingOp(A; decline = false, return_fresh = false, poison_check = false) =
+    InplaceCountingOp(A, Ref(0), Ref(0), decline, return_fresh, poison_check)
+
+(op::InplaceCountingOp)(v::CountingVec) = (op.oop_calls[] += 1; _cv_new(op.A * _cv_check(v)))
+(op::InplaceCountingOp)(v::ReleasingCountingVec) = (op.oop_calls[] += 1; _rcv_new(op.A * _rcv_check(v)))
+KrylovKit._supports_inplace_apply(::InplaceCountingOp, ::Union{CountingVec, ReleasingCountingVec}) = true
+function KrylovKit._apply_inplace!(y::CountingVec, op::InplaceCountingOp, x::CountingVec)
+    y === x && error("Aliasing hazard: _apply_inplace! called with y === x")
+    op.inplace_calls[] += 1
+    op.decline && return nothing
+    xdata = _cv_check(x)
+    ydata = _cv_check(y)
+    if op.return_fresh
+        return _cv_new(op.A * xdata)
+    end
+    op.poison_check && fill!(ydata, eltype(ydata)(NaN))
+    mul!(ydata, op.A, xdata)
+    return y
+end
+function KrylovKit._apply_inplace!(y::ReleasingCountingVec, op::InplaceCountingOp, x::ReleasingCountingVec)
+    y === x && error("Aliasing hazard: _apply_inplace! called with y === x")
+    op.inplace_calls[] += 1
+    op.decline && return nothing
+    xdata = _rcv_check(x)
+    ydata = _rcv_check(y)
+    op.return_fresh && return _rcv_new(op.A * xdata)
+    op.poison_check && fill!(ydata, eltype(ydata)(NaN))
+    mul!(ydata, op.A, xdata)
+    return y
+end
+
+@testset "Solve-local vector reuse (_apply_inplace! and basistransform!)" begin
+    m = 20
+    A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+    x0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # 1. GMRES with in-place op: reuses slots, bit-identical to OOP, never touches inputs/outputs, NaN-safe
+        _cv_reset!()
+        op_ip = InplaceCountingOp(A_nsr; poison_check = true)
+        b = _cv_new(copy(x0_raw))
+        x0 = _cv_new(zeros(m))
+        b_snap = copy(b.data)
+        x0_snap = copy(x0.data)
+        sol_ip, info_ip = linsolve(op_ip, b, x0, GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        n_created_ip = _CV_NEXT_ID[]
+        @test info_ip.converged == 1
+        @test op_ip.inplace_calls[] > 10
+        @test b.data == b_snap && x0.data == x0_snap
+        @test _assert_safety((b, x0), (sol_ip, info_ip.residual)) > 0
+
+        _cv_reset!()
+        f_oop = v -> _cv_new(A_nsr * _cv_check(v))
+        sol_oop, info_oop = linsolve(f_oop, _cv_new(copy(x0_raw)), _cv_new(zeros(m)), GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        n_created_oop = _CV_NEXT_ID[]
+        @test n_created_ip < n_created_oop
+        @test reinterpret.(UInt64, sol_ip.data) == reinterpret.(UInt64, sol_oop.data)
+        @test reinterpret.(UInt64, info_ip.residual.data) == reinterpret.(UInt64, info_oop.residual.data)
+
+        # 2. GMRES-DR with in-place op
+        _cv_reset!()
+        op_dr = InplaceCountingOp(A_nsr; poison_check = true)
+        b = _cv_new(copy(x0_raw))
+        x0 = _cv_new(zeros(m))
+        sol_dr, info_dr = linsolve(op_dr, b, x0, GMRES(; krylovdim = 6, deflationdim = 2, maxiter = 15, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        n_dr_ip = _CV_NEXT_ID[]
+        @test info_dr.converged == 1 && op_dr.inplace_calls[] > 5
+        @test _assert_safety((b, x0), (sol_dr, info_dr.residual)) > 0
+
+        _cv_reset!()
+        sol_dr_ref, info_dr_ref = linsolve(f_oop, _cv_new(copy(x0_raw)), _cv_new(zeros(m)), GMRES(; krylovdim = 6, deflationdim = 2, maxiter = 15, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test n_dr_ip < _CV_NEXT_ID[]
+        @test reinterpret.(UInt64, sol_dr.data) == reinterpret.(UInt64, sol_dr_ref.data)
+        @test reinterpret.(UInt64, info_dr.residual.data) == reinterpret.(UInt64, info_dr_ref.residual.data)
+
+        # 3. GMRES with ReleasingCountingVec (_releases_storage == true) + in-place op (exercises r_released reuse)
+        empty!(_RCV_REGISTRY)
+        op_r = InplaceCountingOp(A_nsr; poison_check = true)
+        br = _rcv_new(copy(x0_raw))
+        xr = _rcv_new(zeros(m))
+        sol_r, info_r = linsolve(op_r, br, xr, GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_r.converged == 1 && op_r.inplace_calls[] > 10
+        @test _assert_reg_safety(_RCV_REGISTRY, (br, xr), (sol_r, info_r.residual)) > 0
+        @test reinterpret.(UInt64, sol_r.data) == reinterpret.(UInt64, sol_oop.data)
+
+        # 4. Arnoldi eigsolve/schursolve with in-place op
+        _cv_reset!()
+        op_e = InplaceCountingOp(A_nsr; poison_check = true)
+        x0 = _cv_new(copy(x0_raw))
+        vals_ip, vecs_ip, info_e = eigsolve(op_e, x0, 3, :LR, Arnoldi(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_e.converged >= 3 && op_e.inplace_calls[] > 10
+        @test _assert_safety((x0,), (vecs_ip, info_e.residual)) > 0
+
+        _cv_reset!()
+        vals_ref, vecs_ref, info_er = eigsolve(f_oop, _cv_new(copy(x0_raw)), 3, :LR, Arnoldi(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test vals_ip == vals_ref
+        @test all(reinterpret.(UInt64, real.(vi.data)) == reinterpret.(UInt64, real.(vr.data)) for (vi, vr) in zip(vecs_ip, vecs_ref))
+
+        # 5. _apply_inplace! declining (returning nothing) and returning fresh vector (w !== y)
+        for (dec, fresh) in ((true, false), (false, true))
+            _cv_reset!()
+            op_fb = InplaceCountingOp(A_nsr; decline = dec, return_fresh = fresh)
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            sol_fb, info_fb = linsolve(op_fb, b, x0, GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+            @test info_fb.converged == 1
+            @test _assert_safety((b, x0), (sol_fb, info_fb.residual)) > 0
+            @test reinterpret.(UInt64, sol_fb.data) == reinterpret.(UInt64, sol_oop.data)
+        end
+
+        # 6. CopyInBasisSpec + in-place op (reuses single residual slot across expand! steps)
+        _cv_reset!()
+        op_cib = InplaceCountingOp(A_nsr; poison_check = true)
+        b = _cv_new(copy(x0_raw))
+        x0 = _cv_new(zeros(m))
+        sol_cib, info_cib = linsolve(op_cib, b, x0, GMRES(; krylovdim = 5, maxiter = 1, tol = 1.0e-12, verbosity = SILENT_LEVEL, basis = CopyInBasisSpec()))
+        @test op_cib.inplace_calls[] >= 3
+        @test _assert_safety((b, x0), (sol_cib, info_cib.residual)) > 0
+
+        # 7. Exception mid-solve drains pool cleanly without double-release or touching inputs
+        _cv_reset!()
+        boom_cnt = Ref(0)
+        b = _cv_new(copy(x0_raw))
+        x0 = _cv_new(zeros(m))
+        op_boom = InplaceCountingOp(A_nsr)
+        sol_ok = false
+        try
+            # Trigger on restart 2 by using CopyInBasis or a custom matrix; here just check GMRES matrix exception
+            f_err = v -> (boom_cnt[] += 1; boom_cnt[] == 12 && error("boom"); _cv_new(A_nsr * _cv_check(v)))
+            linsolve(f_err, b, x0, GMRES(; krylovdim = 5, deflationdim = 2, maxiter = 10, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+            sol_ok = true
+        catch e
+            e isa ErrorException || rethrow()
+        end
+        @test !sol_ok
+        @test !b.released && !x0.released
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test count(v -> v.released, values(_CV_REGISTRY)) > 0
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        empty!(_RCV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end

@@ -216,23 +216,29 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
 end
 function initialize!(
         iter::ArnoldiIterator, state::ArnoldiFactorization;
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        pool = nothing, pool_cap::Int = typemax(Int)
     )
     x₀ = iter.x₀
     V = state.V
     old_r = state.r
     r_aliased = _basis_contains_ref(V, old_r)
-    truncate!(V, 1)
+    _truncate!(V, 1, pool, pool_cap)
     H = empty!(state.H)
 
     setscaled!(V, 1, x₀, 1 / norm(x₀))
-    w = apply(iter.operator, V[1])
+    old_r_recycled = false
+    if !r_aliased && pool !== nothing && old_r !== x₀ && !_basis_contains_ref(V, old_r)
+        _pool_release!(pool, old_r, pool_cap)
+        old_r_recycled = true
+    end
+    w = _apply_with_pool(iter.operator, V[1], pool)
     r, α = orthogonalize!!(w, V[1], iter.orth)
     β = norm(r)
     state.k = 1
     push!(H, α, β)
     state.r = r
-    if !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
+    if !old_r_recycled && !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
         release!(old_r)
     end
     if verbosity > EACHITERATION_LEVEL
@@ -242,7 +248,8 @@ function initialize!(
 end
 function expand!(
         iter::ArnoldiIterator, state::ArnoldiFactorization;
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        pool = nothing, pool_cap::Int = typemax(Int)
     )
     state.k += 1
     k = state.k
@@ -251,26 +258,35 @@ function expand!(
     r = state.r
     β = normres(state)
     pushscaled!!(V, r, 1 / β)
+    r_recycled = false
+    if pool !== nothing && r !== iter.x₀ && !_basis_contains_ref(V, r)
+        _pool_release!(pool, r, pool_cap)
+        r_recycled = true
+    end
     m = length(H)
     resize!(H, m + k + 1)
-    r_new, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth)
+    r_new, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth, pool)
     H[m + k + 1] = β
     state.r = r_new
-    if r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
-        release!(r)
+    if !r_recycled && r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
+        _pool_release!(pool, r, pool_cap)
     end
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi expansion to dimension $k: subspace normres = $(normres2string(β))"
     end
     return state
 end
-function shrink!(state::ArnoldiFactorization, k; verbosity::Int = KrylovDefaults.verbosity[])
+function shrink!(
+        state::ArnoldiFactorization, k;
+        verbosity::Int = KrylovDefaults.verbosity[],
+        pool = nothing, pool_cap::Int = typemax(Int)
+    )
     length(state) <= k && return state
     V = state.V
     H = state.H
     old_r = state.r
     r_aliased = _basis_contains_ref(V, old_r)
-    truncate!(V, k + 1)
+    _truncate!(V, k + 1, pool, pool_cap)
     r = pop!(V)
     resize!(H, (k * k + 3 * k) >> 1)
     state.k = k
@@ -280,18 +296,18 @@ function shrink!(state::ArnoldiFactorization, k; verbosity::Int = KrylovDefaults
     end
     r_new = scale!!(r, β)
     state.r = r_new
-    _release_if_unaliased!(r, (r_new,))
+    r !== r_new && _pool_release!(pool, r, pool_cap)
     if !r_aliased && old_r !== r && old_r !== r_new && !_basis_contains_ref(V, old_r)
-        release!(old_r)
+        _pool_release!(pool, old_r, pool_cap)
     end
     return state
 end
 
 # Arnoldi recurrence: simply use provided orthonormalization routines
 function arnoldirecurrence!!(
-        operator, V::Basis, h::AbstractVector, orth::Orthogonalizer
+        operator, V::Basis, h::AbstractVector, orth::Orthogonalizer, pool = nothing
     )
-    w = apply(operator, last(V))
+    w = _apply_with_pool(operator, last(V), pool)
     r, h = orthogonalize!!(w, V, h, orth)
     return r, norm(r)
 end

@@ -147,3 +147,45 @@ if isfile(_ALLOC_SNAP_FILE)
         end
     end
 end
+
+@testset "CPU vector reuse reduces allocations per restart" begin
+    n = 100_000
+    vbytes = n * sizeof(Float64)
+    d0 = [2.0 + 0.5 * sin(0.01 * i) for i in 1:n]
+    A = Tridiagonal(fill(-0.6, n - 1), d0, fill(-0.4, n - 1))
+    b = [cos(0.003 * i) for i in 1:n]
+    x0 = zeros(Float64, n)
+    K = 8
+
+    for (bname, bspec) in (("OrthonormalBasis", KrylovKit.OrthonormalBasisSpec()), ("StridedBasis", StridedBasisSpec()))
+        alg1 = GMRES(; krylovdim = K, maxiter = 1, tol = 1.0e-14, basis = bspec, verbosity = SILENT_LEVEL)
+        alg5 = GMRES(; krylovdim = K, maxiter = 5, tol = 1.0e-14, basis = bspec, verbosity = SILENT_LEVEL)
+        linsolve(A, b, x0, alg1)
+        linsolve(A, b, x0, alg5)
+        a1 = @allocated linsolve(A, b, x0, alg1)
+        a5 = @allocated linsolve(A, b, x0, alg5)
+        # Without reuse, 4 extra restarts allocate >= 4 * K = 32 extra vectors.
+        # With reuse, extra allocations across 4 restarts are well under 2 vectors.
+        extra_per_restart_v = (a5 - a1) / (4 * vbytes)
+        @test extra_per_restart_v < 1.0
+    end
+
+    # GMRES-DR with deflationdim = 2
+    alg_dr1 = GMRES(; krylovdim = K, deflationdim = 2, maxiter = 1, tol = 1.0e-14, verbosity = SILENT_LEVEL)
+    alg_dr5 = GMRES(; krylovdim = K, deflationdim = 2, maxiter = 5, tol = 1.0e-14, verbosity = SILENT_LEVEL)
+    linsolve(A, b, x0, alg_dr1)
+    linsolve(A, b, x0, alg_dr5)
+    adr1 = @allocated linsolve(A, b, x0, alg_dr1)
+    adr5 = @allocated linsolve(A, b, x0, alg_dr5)
+    @test (adr5 - adr1) / (4 * vbytes) < 2.0
+
+    # Arnoldi eigsolve restarts reuse basis & basistransform! slots
+    alg_e1 = Arnoldi(; krylovdim = 10, maxiter = 1, tol = 1.0e-14, verbosity = SILENT_LEVEL)
+    alg_e5 = Arnoldi(; krylovdim = 10, maxiter = 5, tol = 1.0e-14, verbosity = SILENT_LEVEL)
+    eigsolve(A, b, 3, :LM, alg_e1)
+    eigsolve(A, b, 3, :LM, alg_e5)
+    ae1 = @allocated eigsolve(A, b, 3, :LM, alg_e1)
+    ae5 = @allocated eigsolve(A, b, 3, :LM, alg_e5)
+    # Without reuse, 4 restarts allocate ~4 * (4 expand + 6 basistransform!) = 40 vectors.
+    @test (ae5 - ae1) / vbytes < 10.0
+end

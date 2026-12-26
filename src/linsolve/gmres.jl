@@ -49,6 +49,30 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     y[1] = β
     y[2] = zero(T)
 
+    # Solve-local vector recycling pool (never increases GPU peak memory):
+    # - When `operator` supports in-place apply, pool up to `krylovdim` (`krylovdim + 1` for
+    #   GMRES-DR) vectors on OrthonormalBasis or 1 vector on copy-in bases (StridedBasis).
+    # - When `operator` allocates its own output, leave `pool = nothing` on reclaimable
+    #   storage (GPU) so dead vectors return to the mempool immediately; on CPU only pool
+    #   `deflationdim + 1` vectors for GMRES-DR `basistransform!` scratch.
+    V0 = basis(fact)
+    VT = eltype(V0)
+    inplace_op = _supports_inplace_apply(operator, r)
+    is_gpu_like = _releases_storage(r)
+    if inplace_op && maxiter > 1
+        pool_cap = V0 isa OrthonormalBasis ? (deflationdim > 0 ? krylovdim + 1 : krylovdim) : 1
+        pool = sizehint!(Vector{VT}(), pool_cap)
+    elseif inplace_op && copies_on_push(typeof(V0))
+        pool_cap = 1
+        pool = sizehint!(Vector{VT}(), 1)
+    elseif !is_gpu_like && deflationdim > 0 && maxiter > 1 && V0 isa OrthonormalBasis
+        pool_cap = deflationdim + 1
+        pool = sizehint!(Vector{VT}(), pool_cap)
+    else
+        pool_cap = 0
+        pool = nothing
+    end
+
     # Track whether `fact` was already released on a normal exit; on exception `finally`
     # releases `fact` while preserving caller-owned `x₀` and `b`.
     ok = false
@@ -65,7 +89,11 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             if !r_released && _releases_storage(r) &&
                     r !== x₀ && r !== b && r !== x &&
                     !_basis_contains_ref(fact.V, r) && r !== fact.r
-                release!(r)
+                if copies_on_push(typeof(fact.V)) && r === iter.x₀
+                    release!(r)
+                else
+                    _pool_release!(pool, r, pool_cap)
+                end
                 r_released = true
             end
             numiter += 1
@@ -85,7 +113,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                 if alg.verbosity >= EACHITERATION_LEVEL
                     @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
                 end
-                fact = expand!(iter, fact; verbosity = SILENT_LEVEL)
+                fact = expand!(iter, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = pool_cap)
                 numops += 1 # expand! applies the operator once
                 k = length(fact)
                 H = rayleighquotient(fact)
@@ -130,24 +158,36 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
             kept = 0 # length of the factorization kept by a deflated restart
             if β > tol && numiter < maxiter
                 if deflationdim > 0 && k == krylovdim && !iszero(R[k, k])
-                    kept = _gmresdr_deflate!(fact, y, gs, α₀, α₁, deflationdim)
+                    kept = _gmresdr_deflate!(fact, y, gs, α₀, α₁, deflationdim, pool, pool_cap)
                 end
                 if kept == 0
                     # Recompute residual without reevaluating operator
                     w = residual(fact)
                     pushscaled!!(V, w, 1 / normres(fact))
-                    for i in 1:k
-                        rmul!(V, gs[i]')
+                    if is_gpu_like && V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
+                        _rmul_givens_chain!(V, gs, k, pool, pool_cap)
+                    else
+                        for i in 1:k
+                            rmul!(V, gs[i]')
+                        end
                     end
                     if r_released
-                        r = scale(V[k + 1], y[k + 1])
+                        vk1 = V[k + 1]
+                        slot = _pop_gmres_restart_scratch!(pool, V, (vk1, residual(fact), b, x₀, x))
+                        if slot !== nothing
+                            r_new = scale!!(slot, vk1, y[k + 1])
+                            r_new !== slot && _pool_release!(pool, slot, pool_cap)
+                            r = r_new
+                        else
+                            r = scale(vk1, y[k + 1])
+                        end
                         r_released = false
                     else
                         r_old = r
                         r_new = scale!!(r, V[k + 1], y[k + 1])
                         if r_old !== r_new && r_old !== b && r_old !== x₀ && r_old !== x &&
                                 !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
-                            release!(r_old)
+                            _pool_release!(pool, r_old, pool_cap)
                         end
                         r = r_new
                     end
@@ -156,7 +196,13 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                 # Recompute residual and its norm explicitly, to ensure that no
                 # numerical errors have accumulated
                 if r_released
-                    r_tmp = scale(b, one(T))
+                    slot = _pop_gmres_exit_scratch!(pool, V, (residual(fact), b, x₀, x))
+                    if slot !== nothing
+                        r_tmp = scale!!(slot, b, one(T))
+                        r_tmp !== slot && _pool_release!(pool, slot, pool_cap)
+                    else
+                        r_tmp = scale(b, one(T))
+                    end
                     r = r_tmp
                     r_released = false
                 else
@@ -171,6 +217,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                 # Release basis and `fact.r` before explicit residual recomputation so
                 # `Ax = apply(operator, x, α₀, α₁)` does not overlap with the full basis.
                 _release_gmres_fact!(fact, x, r_tmp, x₀, b)
+                _pool_drain!(pool)
                 fact_released = true
                 Ax = apply(operator, x, α₀, α₁)
                 r_new = add!!(r_tmp, Ax, -1)
@@ -210,7 +257,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
                     sizehint!(fact, alg.krylovdim + 1)
                     fact_released = false
                 else
-                    fact = initialize!(iter, fact; verbosity = SILENT_LEVEL)
+                    fact = initialize!(iter, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = pool_cap)
                 end
                 numops += 1 # initialize / initialize! applies operator once
                 y[1] = β
@@ -219,6 +266,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
         end
         ok = true
     finally
+        _pool_drain!(pool)
         if !ok && !fact_released
             V = fact.V
             old_r = fact.r
@@ -237,6 +285,66 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
         end
     end
     return (x, ConvergenceInfo(converged, r, β, numiter, numops))
+end
+
+function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::Int)
+    # Reuse a single scratch vector across all `k` Givens rotations instead of allocating
+    # a fresh `q1′` per rotation (for non-Array GPU/wrapper bases).
+    G1 = gs[1]'
+    q1, q2 = b.basis[G1.i1], b.basis[G1.i2]
+    tmp = (pool isa Vector && !isempty(pool)) ? pop!(pool) : nothing
+    for i in 1:k
+        G = gs[i]'
+        q1, q2 = b.basis[G.i1], b.basis[G.i2]
+        if tmp !== nothing && tmp !== q1 && tmp !== q2
+            t_in = scale!!(tmp, q1, VectorInterface.One())
+            q1′ = add!!(t_in, q2, -conj(G.s), G.c)
+            if t_in !== tmp
+                _pool_release!(pool, tmp, pool_cap)
+            end
+            if q1′ !== t_in
+                _pool_release!(pool, t_in, pool_cap)
+            end
+        else
+            tmp !== nothing && _pool_release!(pool, tmp, pool_cap)
+            q1′ = add(q1, q2, -conj(G.s), G.c)
+        end
+        q2′ = add!!(q2, q1, G.s, G.c)
+        b.basis[G.i1] = q1′
+        _replace_slot!(b, G.i2, q2′, pool, pool_cap)
+        tmp = !_vec_contains_ref(b.basis, q1) ? q1 : nothing
+    end
+    tmp !== nothing && _pool_release!(pool, tmp, pool_cap)
+    return b
+end
+
+@inline function _pop_gmres_restart_scratch!(pool, V::Basis, keeps::Tuple)
+    if pool isa Vector && !isempty(pool)
+        return pop!(pool)
+    end
+    if V isa OrthonormalBasis && length(V.basis) >= 2
+        slot = @inbounds V.basis[1]
+        if !_contains_id(slot, keeps) && !_vec_contains_ref(view(V.basis, 2:length(V.basis)), slot)
+            @inbounds V.basis[1] = pop!(V.basis)
+            return slot
+        end
+    end
+    return nothing
+end
+
+@inline function _pop_gmres_exit_scratch!(pool, V::Basis, keeps::Tuple)
+    if pool isa Vector && !isempty(pool)
+        return pop!(pool)
+    end
+    if V isa OrthonormalBasis && !isempty(V.basis)
+        len = length(V.basis)
+        slot = @inbounds V.basis[len]
+        if !_contains_id(slot, keeps) && !_vec_contains_ref_range(V.basis, len - 1, slot)
+            pop!(V.basis)
+            return slot
+        end
+    end
+    return nothing
 end
 
 @inline function _release_gmres_fact!(fact, x, r, x₀, b)
@@ -276,7 +384,10 @@ end
 #    restored to Arnoldi form, such that A * V * U = V * U * Hk + [V v] * w * hk';
 # 4. the residual coordinates, the basis [V v] * [[U; 0] w] and the factorization.
 # Returns k, with the residual coordinates in y[1:(k + 1)], or 0 if this is not possible.
-function _gmresdr_deflate!(fact::ArnoldiFactorization, y, gs, α₀, α₁, deflationdim)
+function _gmresdr_deflate!(
+        fact::ArnoldiFactorization, y, gs, α₀, α₁, deflationdim,
+        pool = nothing, pool_cap::Int = 0
+    )
     m = length(fact)
     T = eltype(y)
     H = Matrix{T}(rayleighquotient(fact))
@@ -332,11 +443,11 @@ function _gmresdr_deflate!(fact::ArnoldiFactorization, y, gs, α₀, α₁, defl
 
     V = basis(fact)
     pushscaled!!(V, residual(fact), 1 / h)
-    basistransform!(V, hcat(vcat(U, zeros(T, 1, k)), w))
+    _basistransform!(V, hcat(vcat(U, zeros(T, 1, k)), w), pool, pool_cap)
     B = rayleighquotient(fact)
     for j in 1:k, i in 1:(j + 1)
         B[i, j] = Hk[i, j]
     end
-    shrink!(fact, k)
+    shrink!(fact, k; pool = pool, pool_cap = pool_cap)
     return k
 end
