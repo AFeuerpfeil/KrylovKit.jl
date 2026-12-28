@@ -30,9 +30,9 @@ end
 
 testsuite = find_tests(@__DIR__)
 delete!(testsuite, "testsetup")
-# Exclude gated GPU tests (separate project env test/gpu/Project.toml) and snapshot generator script
+# Exclude gated GPU tests (separate project env test/gpu/Project.toml)
 for k in collect(keys(testsuite))
-    if startswith(k, "gpu") || k == "basis/gen_snapshots" || k == "basis/snapshots_fdc8803"
+    if startswith(k, "gpu")
         delete!(testsuite, k)
     end
 end

@@ -4,9 +4,9 @@
 # inside try/finally when running in a multi-threaded Julia session).
 # Uses exact UInt64 bit comparison (`reinterpret(UInt64, a) === reinterpret(UInt64, b)`).
 
-const _SNAP_FILE = joinpath(@__DIR__, "snapshots_fdc8803.jl")
+const _SNAP_FILE = joinpath(@__DIR__, "..", "..", "benchmark", "snapshots", "snapshots_fdc8803.jl")
 
-# Deterministic fixtures (MUST stay identical to test/basis/gen_snapshots.jl)
+# Deterministic fixtures (MUST stay identical to benchmark/snapshots/gen_snapshots.jl)
 function _bi_sym_mat(m::Int)
     return [
         i == j ? Float64(2 * m + i) : Float64(1) / Float64((i - j)^2 + 2)

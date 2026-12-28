@@ -5,11 +5,11 @@
 #
 #   cloudtop2-test-run --root <fdc8803-worktree> --timeout 1800 -- \
 #     env JULIA_NUM_THREADS=1 JULIA_NO_SYSIMAGE=1 \
-#     ~/bin/julia --startup-file=no --project=test test/basis/gen_snapshots.jl
+#     ~/bin/julia --startup-file=no --project=test benchmark/snapshots/gen_snapshots.jl
 #
 # Redirect stdout (stripping runner banner lines if any, or use the sentinel
 # markers `# BEGIN_SNAPSHOTS_FDC8803` / `# END_SNAPSHOTS_FDC8803`) into
-# `test/basis/snapshots_fdc8803.jl`.
+# `benchmark/snapshots/snapshots_fdc8803.jl`.
 #
 # Uses pure integer/rational formulas for all matrices and starting vectors so
 # fixtures never depend on RNG stream changes across Julia versions.

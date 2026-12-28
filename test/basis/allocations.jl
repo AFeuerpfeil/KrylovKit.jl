@@ -73,7 +73,7 @@ using KrylovKit:
 end
 
 # OrthonormalBasisSpec() <= fdc8803 baseline (checked when snapshots file is loaded)
-const _ALLOC_SNAP_FILE = joinpath(@__DIR__, "snapshots_fdc8803.jl")
+const _ALLOC_SNAP_FILE = joinpath(@__DIR__, "..", "..", "benchmark", "snapshots", "snapshots_fdc8803.jl")
 if isfile(_ALLOC_SNAP_FILE)
     let mod = Module(:AllocSnapCheck)
         Base.include(mod, _ALLOC_SNAP_FILE)
