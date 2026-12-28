@@ -74,76 +74,76 @@ end
 
 # OrthonormalBasisSpec() <= fdc8803 baseline (checked when snapshots file is loaded)
 const _ALLOC_SNAP_FILE = joinpath(@__DIR__, "..", "..", "benchmark", "snapshots", "snapshots_fdc8803.jl")
-if isfile(_ALLOC_SNAP_FILE)
-    let mod = Module(:AllocSnapCheck)
-        Base.include(mod, _ALLOC_SNAP_FILE)
-        snap_ver = mod.SNAPSHOT_VERSION
-        baselines = mod.ALLOC_BASELINES_FDC8803
+isfile(_ALLOC_SNAP_FILE) || error("Missing required snapshot file: $_ALLOC_SNAP_FILE")
 
-        @testset "OrthonormalBasisSpec allocation non-regression vs fdc8803" begin
-            prev_nt = KrylovKit.get_num_threads()
-            KrylovKit.disable_threads()
-            try
-                m, mr, kr = 20, 24, 16
-                A_sym = [i == j ? Float64(2 * m + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:m, j in 1:m]
-                A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
-                A_rect = [Float64(((i * 7 + j * 13) % 23) - 11) / Float64(10 + i + j) + (i == j ? 2.0 : 0.0) for i in 1:mr, j in 1:kr]
-                x0 = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
-                x0_rect = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:mr]
+let mod = Module(:AllocSnapCheck)
+    Base.include(mod, _ALLOC_SNAP_FILE)
+    snap_ver = mod.SNAPSHOT_VERSION
+    baselines = mod.ALLOC_BASELINES_FDC8803
 
-                warm_alloc(f) = (f(); @allocated f())
+    @testset "OrthonormalBasisSpec allocation non-regression vs fdc8803" begin
+        prev_nt = KrylovKit.get_num_threads()
+        KrylovKit.disable_threads()
+        try
+            m, mr, kr = 20, 24, 16
+            A_sym = [i == j ? Float64(2 * m + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:m, j in 1:m]
+            A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+            A_rect = [Float64(((i * 7 + j * 13) % 23) - 11) / Float64(10 + i + j) + (i == j ? 2.0 : 0.0) for i in 1:mr, j in 1:kr]
+            x0 = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+            x0_rect = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:mr]
 
-                if VERSION == snap_ver && Threads.nthreads() == 1
-                    a_eig = warm_alloc(() -> eigsolve(A_sym, x0, 3, :SR, Lanczos(; krylovdim = 10, maxiter = 20, tol = 1.0e-12, verbosity = SILENT_LEVEL)))
-                    a_lin = warm_alloc(() -> linsolve(A_nsr, x0, zero(x0), GMRES(; krylovdim = 8, maxiter = 10, tol = 1.0e-12, verbosity = SILENT_LEVEL)))
-                    a_svd = warm_alloc(() -> svdsolve(A_rect, x0_rect, 3, :LR, GKL(; krylovdim = 10, maxiter = 20, tol = 1.0e-12, verbosity = SILENT_LEVEL)))
+            warm_alloc(f) = (f(); @allocated f())
 
-                    @test a_eig <= baselines["eigsolve_lanczos_real"]
-                    @test a_lin <= baselines["linsolve_gmres_real"]
-                    @test a_svd <= baselines["svdsolve_real"]
+            if VERSION == snap_ver && Threads.nthreads() == 1
+                a_eig = warm_alloc(() -> eigsolve(A_sym, x0, 3, :SR, Lanczos(; krylovdim = 10, maxiter = 20, tol = 1.0e-12, verbosity = SILENT_LEVEL)))
+                a_lin = warm_alloc(() -> linsolve(A_nsr, x0, zero(x0), GMRES(; krylovdim = 8, maxiter = 10, tol = 1.0e-12, verbosity = SILENT_LEVEL)))
+                a_svd = warm_alloc(() -> svdsolve(A_rect, x0_rect, 3, :LR, GKL(; krylovdim = 10, maxiter = 20, tol = 1.0e-12, verbosity = SILENT_LEVEL)))
 
-                    it_l = LanczosIterator(A_sym, x0)
-                    f_l = initialize(it_l; verbosity = SILENT_LEVEL)
-                    expand!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    shrink!(f_l, 1; verbosity = SILENT_LEVEL)
-                    a_l_init = warm_alloc(() -> initialize!(it_l, f_l; verbosity = SILENT_LEVEL))
-                    initialize!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    expand!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    initialize!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    a_l_exp = @allocated expand!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    expand!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    shrink!(f_l, 2; verbosity = SILENT_LEVEL)
-                    expand!(it_l, f_l; verbosity = SILENT_LEVEL)
-                    a_l_shr = @allocated shrink!(f_l, 2; verbosity = SILENT_LEVEL)
-                    @test a_l_init <= baselines["lanczos_initialize!"]
-                    @test a_l_exp <= baselines["lanczos_expand!"]
-                    @test a_l_shr <= baselines["lanczos_shrink!"]
+                @test a_eig <= baselines["eigsolve_lanczos_real"]
+                @test a_lin <= baselines["linsolve_gmres_real"]
+                @test a_svd <= baselines["svdsolve_real"]
 
-                    it_a = ArnoldiIterator(A_nsr, x0)
-                    f_a = initialize(it_a; verbosity = SILENT_LEVEL)
-                    expand!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    shrink!(f_a, 1; verbosity = SILENT_LEVEL)
-                    a_a_init = warm_alloc(() -> initialize!(it_a, f_a; verbosity = SILENT_LEVEL))
-                    initialize!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    expand!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    initialize!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    a_a_exp = @allocated expand!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    expand!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    shrink!(f_a, 2; verbosity = SILENT_LEVEL)
-                    expand!(it_a, f_a; verbosity = SILENT_LEVEL)
-                    a_a_shr = @allocated shrink!(f_a, 2; verbosity = SILENT_LEVEL)
-                    @test a_a_init <= baselines["arnoldi_initialize!"]
-                    @test a_a_exp <= baselines["arnoldi_expand!"]
-                    @test a_a_shr <= baselines["arnoldi_shrink!"]
-                else
-                    @info "Skipping fdc8803 allocation baseline check (requires VERSION==$snap_ver and nthreads()==1; got VERSION=$VERSION, nthreads()=$(Threads.nthreads()))"
-                    # Still smoke-test that solvers run cleanly
-                    eigsolve(A_sym, x0, 3, :SR, Lanczos(; krylovdim = 10, maxiter = 20, tol = 1.0e-12, verbosity = SILENT_LEVEL))
-                    @test true
-                end
-            finally
-                KrylovKit.set_num_threads(prev_nt)
+                it_l = LanczosIterator(A_sym, x0)
+                f_l = initialize(it_l; verbosity = SILENT_LEVEL)
+                expand!(it_l, f_l; verbosity = SILENT_LEVEL)
+                shrink!(f_l, 1; verbosity = SILENT_LEVEL)
+                a_l_init = warm_alloc(() -> initialize!(it_l, f_l; verbosity = SILENT_LEVEL))
+                initialize!(it_l, f_l; verbosity = SILENT_LEVEL)
+                expand!(it_l, f_l; verbosity = SILENT_LEVEL)
+                initialize!(it_l, f_l; verbosity = SILENT_LEVEL)
+                a_l_exp = @allocated expand!(it_l, f_l; verbosity = SILENT_LEVEL)
+                expand!(it_l, f_l; verbosity = SILENT_LEVEL)
+                shrink!(f_l, 2; verbosity = SILENT_LEVEL)
+                expand!(it_l, f_l; verbosity = SILENT_LEVEL)
+                a_l_shr = @allocated shrink!(f_l, 2; verbosity = SILENT_LEVEL)
+                @test a_l_init <= baselines["lanczos_initialize!"]
+                @test a_l_exp <= baselines["lanczos_expand!"]
+                @test a_l_shr <= baselines["lanczos_shrink!"]
+
+                it_a = ArnoldiIterator(A_nsr, x0)
+                f_a = initialize(it_a; verbosity = SILENT_LEVEL)
+                expand!(it_a, f_a; verbosity = SILENT_LEVEL)
+                shrink!(f_a, 1; verbosity = SILENT_LEVEL)
+                a_a_init = warm_alloc(() -> initialize!(it_a, f_a; verbosity = SILENT_LEVEL))
+                initialize!(it_a, f_a; verbosity = SILENT_LEVEL)
+                expand!(it_a, f_a; verbosity = SILENT_LEVEL)
+                initialize!(it_a, f_a; verbosity = SILENT_LEVEL)
+                a_a_exp = @allocated expand!(it_a, f_a; verbosity = SILENT_LEVEL)
+                expand!(it_a, f_a; verbosity = SILENT_LEVEL)
+                shrink!(f_a, 2; verbosity = SILENT_LEVEL)
+                expand!(it_a, f_a; verbosity = SILENT_LEVEL)
+                a_a_shr = @allocated shrink!(f_a, 2; verbosity = SILENT_LEVEL)
+                @test a_a_init <= baselines["arnoldi_initialize!"]
+                @test a_a_exp <= baselines["arnoldi_expand!"]
+                @test a_a_shr <= baselines["arnoldi_shrink!"]
+            else
+                @info "Skipping fdc8803 allocation baseline check (requires VERSION==$snap_ver and nthreads()==1; got VERSION=$VERSION, nthreads()=$(Threads.nthreads()))"
+                # Still smoke-test that solvers run cleanly
+                eigsolve(A_sym, x0, 3, :SR, Lanczos(; krylovdim = 10, maxiter = 20, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+                @test true
             end
+        finally
+            KrylovKit.set_num_threads(prev_nt)
         end
     end
 end
