@@ -76,215 +76,225 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     # Track whether `fact` was already released on a normal exit; on exception `finally`
     # releases `fact` while preserving caller-owned `x₀` and `b`.
     ok = false
-    fact_released = false
-    r_released = false
-    converged = 0
+    fact_ref = Ref(fact)
+    fact_released_ref = Ref(false)
+    local x, r, β, converged, numiter, numops, r_released
     try
-        while true # restart loop
-            # Release the idle outer residual `r` during the inner Arnoldi loop when its
-            # storage is actually reclaimable and it is not aliased with caller inputs, `x`,
-            # or `fact`. It will be reallocated on demand after the loop.
-            # Note: `iter` retains a reference to `r` only until the next restart constructs
-            # a new `ArnoldiIterator`; `expand!` never reads `iter.x₀` (only checks `r !== iter.x₀`).
-            if !r_released && _releases_storage(r) &&
-                    r !== x₀ && r !== b && r !== x &&
-                    !_basis_contains_ref(fact.V, r) && r !== fact.r
-                if copies_on_push(typeof(fact.V)) && r === iter.x₀
-                    release!(r)
-                else
-                    _pool_release!(pool, r, pool_cap)
-                end
-                r_released = true
-            end
-            numiter += 1
-            # QR of the starting Hessenberg matrix; y[1:(k + 1)] holds the residual in the basis
-            # extended with residual(fact) / normres(fact)
-            k = length(fact)
-            H = rayleighquotient(fact)
-            for j in 1:k
-                _gmres_hessenbergcolumn!(R, gs, H, j, α₀, α₁)
-                hj = j < k ? H[j + 1, j] : normres(fact)
-                gs[j], R[j, j] = givens(R[j, j], α₁ * hj, j, j + 1)
-                lmul!(gs[j], y)
-            end
-            β = convert(S, abs(y[k + 1]))
-
-            while (!iszero(R[k, k]) && β > tol && length(fact) < krylovdim) # inner arnoldi loop
-                if alg.verbosity >= EACHITERATION_LEVEL
-                    @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
-                end
-                fact = expand!(iter, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = pool_cap)
-                numops += 1 # expand! applies the operator once
-                k = length(fact)
-                H = rayleighquotient(fact)
-                _gmres_hessenbergcolumn!(R, gs, H, k, α₀, α₁)
-
-                # Compute new Givens rotations for final row and also apply to right hand side
-                if hypot(R[k, k], α₁ * normres(fact)) < tol
-                    if alg.verbosity >= WARN_LEVEL
-                        @warn "$name linsolve in iteration $numiter; step $k: linear operator is singular in Krylov subspace"
-                    end
-                    # rotate all the weight into y[k + 1]
-                    gs[k], y[k + 1] = givens(zero(T), y[k], k + 1, k)
-                    y[k] = zero(T)
-                    R[k, k] = zero(T)
-                else
-                    gs[k], R[k, k] = givens(R[k, k], α₁ * normres(fact), k, k + 1)
-                    y[k + 1] = zero(T)
-                    lmul!(gs[k], y)
-                end
-
-                # New error
-                β = convert(S, abs(y[k + 1]))
-            end
-
-            # Solve upper triangular system
-            if iszero(R[k, k]) && iszero(y[k])
-                ldiv!(UpperTriangular(R), y, 1:(k - 1))
-            else
-                ldiv!(UpperTriangular(R), y, 1:k)
-            end
-
-            # Update x
-            V = basis(fact)
-            x_new = unproject!!(x, V, view(y, 1:k), 1, 1)
-            if r_released
-                _release_if_unaliased!(x, (x_new, x₀, b))
-            else
-                _release_if_unaliased!(x, (x_new, x₀, b, r))
-            end
-            x = x_new
-
-            kept = 0 # length of the factorization kept by a deflated restart
-            if β > tol && numiter < maxiter
-                if deflationdim > 0 && k == krylovdim && !iszero(R[k, k])
-                    kept = _gmresdr_deflate!(fact, y, gs, α₀, α₁, deflationdim, pool, pool_cap)
-                end
-                if kept == 0
-                    # Recompute residual without reevaluating operator
-                    w = residual(fact)
-                    pushscaled!!(V, w, 1 / normres(fact))
-                    if is_gpu_like && V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
-                        _rmul_givens_chain!(V, gs, k, pool, pool_cap)
-                    else
-                        for i in 1:k
-                            rmul!(V, gs[i]')
-                        end
-                    end
-                    if r_released
-                        vk1 = V[k + 1]
-                        slot = _pop_gmres_restart_scratch!(pool, V, (vk1, residual(fact), b, x₀, x))
-                        if slot !== nothing
-                            r_new = scale!!(slot, vk1, y[k + 1])
-                            r_new !== slot && _pool_release!(pool, slot, pool_cap)
-                            r = r_new
-                        else
-                            r = scale(vk1, y[k + 1])
-                        end
-                        r_released = false
-                    else
-                        r_old = r
-                        r_new = scale!!(r, V[k + 1], y[k + 1])
-                        if r_old !== r_new && r_old !== b && r_old !== x₀ && r_old !== x &&
-                                !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
-                            _pool_release!(pool, r_old, pool_cap)
-                        end
-                        r = r_new
-                    end
-                end
-            else
-                # Recompute residual and its norm explicitly, to ensure that no
-                # numerical errors have accumulated
-                if r_released
-                    slot = _pop_gmres_exit_scratch!(pool, V, (residual(fact), b, x₀, x))
-                    if slot !== nothing
-                        r_tmp = scale!!(slot, b, one(T))
-                        r_tmp !== slot && _pool_release!(pool, slot, pool_cap)
-                    else
-                        r_tmp = scale(b, one(T))
-                    end
-                    r = r_tmp
-                    r_released = false
-                else
-                    r_old = r
-                    r_tmp = scale!!(r, b, 1)
-                    if r_old !== r_tmp && r_old !== b && r_old !== x₀ && r_old !== x &&
-                            !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
-                        release!(r_old)
-                    end
-                    r = r_tmp
-                end
-                # Release basis and `fact.r` before explicit residual recomputation so
-                # `Ax = apply(operator, x, α₀, α₁)` does not overlap with the full basis.
-                _release_gmres_fact!(fact, x, r_tmp, x₀, b)
-                _pool_drain!(pool)
-                fact_released = true
-                Ax = apply(operator, x, α₀, α₁)
-                r_new = add!!(r_tmp, Ax, -1)
-                _release_if_unaliased!(Ax, (r_new, x, b, x₀))
-                _release_if_unaliased!(r_tmp, (r_new, x, b, x₀))
-                r = r_new
-                numops += 1
-                β = norm(r)
-                if β < tol
-                    if alg.verbosity >= STARTSTOP_LEVEL
-                        @info """$name linsolve converged at iteration $numiter, step $k:
-                        * norm of residual = $(normres2string(β))
-                        * number of operations = $numops"""
-                    end
-                    converged = 1
-                    break
-                end
-            end
-            if numiter >= maxiter
-                if alg.verbosity >= WARN_LEVEL
-                    @warn """$name linsolve stopped without converging after $numiter iterations:
-                    * norm of residual = $(normres2string(β))
-                    * number of operations = $numops"""
-                end
-                converged = 0
-                break
-            end
-            if alg.verbosity >= EACHITERATION_LEVEL
-                @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
-            end
-
-            if kept == 0
-                # Restart Arnoldi factorization with new r
-                iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
-                if fact_released
-                    fact = initialize(iter; verbosity = SILENT_LEVEL)
-                    sizehint!(fact, alg.krylovdim + 1)
-                    fact_released = false
-                else
-                    fact = initialize!(iter, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = pool_cap)
-                end
-                numops += 1 # initialize / initialize! applies operator once
-                y[1] = β
-                y[2] = zero(T)
-            end
-        end
+        x, r, β, converged, numiter, numops, r_released = _gmres_loop!(
+            operator, b, x₀, alg, name, deflationdim, α₀, α₁, T, r, x, β, tol,
+            krylovdim, maxiter, y, gs, R, iter, fact, fact_ref, fact_released_ref,
+            numiter, numops, is_gpu_like, pool, pool_cap
+        )
         ok = true
     finally
         _pool_drain!(pool)
-        if !ok && !fact_released
-            V = fact.V
-            old_r = fact.r
-            r_aliased = _basis_contains_ref(V, old_r)
-            release_basis!(V)
-            if !r_aliased && old_r !== x₀ && old_r !== b
-                release!(old_r)
-            end
+        if !ok && !fact_released_ref[]
+            _release_gmres_fact!(fact_ref[], nothing, nothing, x₀, b)
         end
     end
-    if !fact_released
-        if r_released
-            _release_gmres_fact!(fact, x, nothing, x₀, b)
-        else
-            _release_gmres_fact!(fact, x, r, x₀, b)
-        end
+    if !fact_released_ref[]
+        _release_gmres_fact!(fact_ref[], x, r_released ? nothing : r, x₀, b)
     end
     return (x, ConvergenceInfo(converged, r, β, numiter, numops))
+end
+
+function _gmres_loop!(
+        operator, b, x₀, alg::GMRES, name::String, deflationdim::Int, α₀, α₁, ::Type{T},
+        r, x, β, tol, krylovdim::Int, maxiter::Int, y, gs, R, iter, fact::F,
+        fact_ref::Base.RefValue{F}, fact_released_ref::Base.RefValue{Bool},
+        numiter::Int, numops::Int, is_gpu_like::Bool, pool, pool_cap::Int
+    ) where {T, F}
+    fact_released = false
+    r_released = false
+    converged = 0
+    while true # restart loop
+        # Release the idle outer residual `r` during the inner Arnoldi loop when its
+        # storage is actually reclaimable and it is not aliased with caller inputs, `x`,
+        # or `fact`. It will be reallocated on demand after the loop.
+        # Note: `iter` retains a reference to `r` only until the next restart constructs
+        # a new `ArnoldiIterator`; `expand!` never reads `iter.x₀` (only checks `r !== iter.x₀`).
+        if !r_released && _releases_storage(r) &&
+                r !== x₀ && r !== b && r !== x &&
+                !_basis_contains_ref(fact.V, r) && r !== fact.r
+            if copies_on_push(typeof(fact.V)) && r === iter.x₀
+                release!(r)
+            else
+                _pool_release!(pool, r, pool_cap)
+            end
+            r_released = true
+        end
+        numiter += 1
+        # QR of the starting Hessenberg matrix; y[1:(k + 1)] holds the residual in the basis
+        # extended with residual(fact) / normres(fact)
+        k = length(fact)
+        H = rayleighquotient(fact)
+        for j in 1:k
+            _gmres_hessenbergcolumn!(R, gs, H, j, α₀, α₁)
+            hj = j < k ? H[j + 1, j] : normres(fact)
+            gs[j], R[j, j] = givens(R[j, j], α₁ * hj, j, j + 1)
+            lmul!(gs[j], y)
+        end
+        β = convert(S, abs(y[k + 1]))
+
+        while (!iszero(R[k, k]) && β > tol && length(fact) < krylovdim) # inner arnoldi loop
+            if alg.verbosity >= EACHITERATION_LEVEL
+                @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
+            end
+            fact = expand!(iter, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = pool_cap)
+            numops += 1 # expand! applies the operator once
+            k = length(fact)
+            H = rayleighquotient(fact)
+            _gmres_hessenbergcolumn!(R, gs, H, k, α₀, α₁)
+
+            # Compute new Givens rotations for final row and also apply to right hand side
+            if hypot(R[k, k], α₁ * normres(fact)) < tol
+                if alg.verbosity >= WARN_LEVEL
+                    @warn "$name linsolve in iteration $numiter; step $k: linear operator is singular in Krylov subspace"
+                end
+                # rotate all the weight into y[k + 1]
+                gs[k], y[k + 1] = givens(zero(T), y[k], k + 1, k)
+                y[k] = zero(T)
+                R[k, k] = zero(T)
+            else
+                gs[k], R[k, k] = givens(R[k, k], α₁ * normres(fact), k, k + 1)
+                y[k + 1] = zero(T)
+                lmul!(gs[k], y)
+            end
+
+            # New error
+            β = convert(S, abs(y[k + 1]))
+        end
+
+        # Solve upper triangular system
+        if iszero(R[k, k]) && iszero(y[k])
+            ldiv!(UpperTriangular(R), y, 1:(k - 1))
+        else
+            ldiv!(UpperTriangular(R), y, 1:k)
+        end
+
+        # Update x
+        V = basis(fact)
+        x_new = unproject!!(x, V, view(y, 1:k), 1, 1)
+        if r_released
+            _release_if_unaliased!(x, (x_new, x₀, b))
+        else
+            _release_if_unaliased!(x, (x_new, x₀, b, r))
+        end
+        x = x_new
+
+        kept = 0 # length of the factorization kept by a deflated restart
+        if β > tol && numiter < maxiter
+            if deflationdim > 0 && k == krylovdim && !iszero(R[k, k])
+                kept = _gmresdr_deflate!(fact, y, gs, α₀, α₁, deflationdim, pool, pool_cap)
+            end
+            if kept == 0
+                # Recompute residual without reevaluating operator
+                w = residual(fact)
+                pushscaled!!(V, w, 1 / normres(fact))
+                if is_gpu_like && V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
+                    _rmul_givens_chain!(V, gs, k, pool, pool_cap)
+                else
+                    for i in 1:k
+                        rmul!(V, gs[i]')
+                    end
+                end
+                if r_released
+                    vk1 = V[k + 1]
+                    slot = _pop_gmres_restart_scratch!(pool, V, (vk1, residual(fact), b, x₀, x))
+                    if slot !== nothing
+                        r_new = scale!!(slot, vk1, y[k + 1])
+                        r_new !== slot && _pool_release!(pool, slot, pool_cap)
+                        r = r_new
+                    else
+                        r = scale(vk1, y[k + 1])
+                    end
+                    r_released = false
+                else
+                    r_old = r
+                    r_new = scale!!(r, V[k + 1], y[k + 1])
+                    if r_old !== r_new && r_old !== b && r_old !== x₀ && r_old !== x &&
+                            !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
+                        _pool_release!(pool, r_old, pool_cap)
+                    end
+                    r = r_new
+                end
+            end
+        else
+            # Recompute residual and its norm explicitly, to ensure that no
+            # numerical errors have accumulated
+            if r_released
+                slot = _pop_gmres_exit_scratch!(pool, V, (residual(fact), b, x₀, x))
+                if slot !== nothing
+                    r_tmp = scale!!(slot, b, one(T))
+                    r_tmp !== slot && _pool_release!(pool, slot, pool_cap)
+                else
+                    r_tmp = scale(b, one(T))
+                end
+                r = r_tmp
+                r_released = false
+            else
+                r_old = r
+                r_tmp = scale!!(r, b, 1)
+                if r_old !== r_tmp && r_old !== b && r_old !== x₀ && r_old !== x &&
+                        !_basis_contains_ref(V, r_old) && r_old !== residual(fact)
+                    release!(r_old)
+                end
+                r = r_tmp
+            end
+            # Release basis and `fact.r` before explicit residual recomputation so
+            # `Ax = apply(operator, x, α₀, α₁)` does not overlap with the full basis.
+            _release_gmres_fact!(fact, x, r_tmp, x₀, b)
+            _pool_drain!(pool)
+            fact_released = true
+            fact_released_ref[] = true
+            Ax = apply(operator, x, α₀, α₁)
+            r_new = add!!(r_tmp, Ax, -1)
+            _release_if_unaliased!(Ax, (r_new, x, b, x₀))
+            _release_if_unaliased!(r_tmp, (r_new, x, b, x₀))
+            r = r_new
+            numops += 1
+            β = norm(r)
+            if β < tol
+                if alg.verbosity >= STARTSTOP_LEVEL
+                    @info """$name linsolve converged at iteration $numiter, step $k:
+                    * norm of residual = $(normres2string(β))
+                    * number of operations = $numops"""
+                end
+                converged = 1
+                break
+            end
+        end
+        if numiter >= maxiter
+            if alg.verbosity >= WARN_LEVEL
+                @warn """$name linsolve stopped without converging after $numiter iterations:
+                * norm of residual = $(normres2string(β))
+                * number of operations = $numops"""
+            end
+            converged = 0
+            break
+        end
+        if alg.verbosity >= EACHITERATION_LEVEL
+            @info "$name linsolve in iteration $numiter; step $k: normres = $(normres2string(β))"
+        end
+
+        if kept == 0
+            # Restart Arnoldi factorization with new r
+            iter = ArnoldiIterator(operator, r, alg.orth; basis = alg.basis, maxdim = krylovdim + 1)
+            if fact_released
+                fact = initialize(iter; verbosity = SILENT_LEVEL)
+                sizehint!(fact, alg.krylovdim + 1)
+                fact_ref[] = fact
+                fact_released = false
+                fact_released_ref[] = false
+            else
+                fact = initialize!(iter, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = pool_cap)
+            end
+            numops += 1 # initialize / initialize! applies operator once
+            y[1] = β
+            y[2] = zero(T)
+        end
+    end
+    return x, r, β, converged, numiter, numops, r_released
 end
 
 function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::Int)

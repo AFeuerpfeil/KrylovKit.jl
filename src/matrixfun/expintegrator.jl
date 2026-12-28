@@ -177,22 +177,50 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
 
     # start outer iteration loop
     numiter = 1
-    try
-        while true
-            K = length(fact)
-            V = basis(fact)
+    return try
+        _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
+    finally
+        _release_fact!(fact, (w[1], u...))
+        for j in 2:(p + 1)
+            wj = w[j]
+            if wj !== w[1] && !_contains_id(wj, u)
+                release!(wj)
+            end
+        end
+    end
+end
 
-            if K == krylovdim
-                if numiter < maxiter
-                    Δτ = min(Δτ, τ - τ₀)
-                    if isfinite(τ) # try to adapt minimal time step
-                        Δτmin = (τ - τ₀) / (maxiter - numiter + 1)
-                    end
-                else
-                    Δτ = τ - τ₀
+function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
+    while true
+        K = length(fact)
+        V = basis(fact)
+
+        if K == krylovdim
+            if numiter < maxiter
+                Δτ = min(Δτ, τ - τ₀)
+                if isfinite(τ) # try to adapt minimal time step
+                    Δτmin = (τ - τ₀) / (maxiter - numiter + 1)
                 end
+            else
+                Δτ = τ - τ₀
+            end
 
-                # Small matrix exponential and error estimation
+            # Small matrix exponential and error estimation
+            H = fill!(view(HH, 1:(K + p + 1), 1:(K + p + 1)), zero(T))
+            mul!(view(H, 1:K, 1:K), rayleighquotient(fact), sgn * Δτ)
+            H[1, K + 1] = 1
+            for i in 1:p
+                H[K + i, K + i + 1] = 1
+            end
+            expH = exp(H) # LinearAlgebra.exp! is type unstable for SubArray instances
+            ϵ = abs(Δτ^p * β * normres(fact) * expH[K, K + p + 1])
+            ω = ϵ / (Δτ * η)
+
+            q::S = K / 2
+            while numiter < maxiter && ω >= one(ω) && Δτ > Δτmin
+                ϵ_prev = ϵ
+                Δτ_prev = Δτ
+                Δτ = max(Δτ * (γ / ω)^(1 / (q + 1)), Δτmin)
                 H = fill!(view(HH, 1:(K + p + 1), 1:(K + p + 1)), zero(T))
                 mul!(view(H, 1:K, 1:K), rayleighquotient(fact), sgn * Δτ)
                 H[1, K + 1] = 1
@@ -202,135 +230,110 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
                 expH = exp(H) # LinearAlgebra.exp! is type unstable for SubArray instances
                 ϵ = abs(Δτ^p * β * normres(fact) * expH[K, K + p + 1])
                 ω = ϵ / (Δτ * η)
+                q = max(zero(q), log(ϵ / ϵ_prev) / log(Δτ / Δτ_prev) - 1)
+            end
 
-                q::S = K / 2
-                while numiter < maxiter && ω >= one(ω) && Δτ > Δτmin
-                    ϵ_prev = ϵ
-                    Δτ_prev = Δτ
-                    Δτ = max(Δτ * (γ / ω)^(1 / (q + 1)), Δτmin)
-                    H = fill!(view(HH, 1:(K + p + 1), 1:(K + p + 1)), zero(T))
-                    mul!(view(H, 1:K, 1:K), rayleighquotient(fact), sgn * Δτ)
-                    H[1, K + 1] = 1
-                    for i in 1:p
-                        H[K + i, K + i + 1] = 1
-                    end
-                    expH = exp(H) # LinearAlgebra.exp! is type unstable for SubArray instances
-                    ϵ = abs(Δτ^p * β * normres(fact) * expH[K, K + p + 1])
-                    ω = ϵ / (Δτ * η)
-                    q = max(zero(q), log(ϵ / ϵ_prev) / log(Δτ / Δτ_prev) - 1)
-                end
+            # take time step
+            τ₀ = numiter < maxiter ? τ₀ + Δτ : τ # to avoid floating point errors
+            totalerr += ϵ
+            jfac = 1
+            for j in 1:(p - 1)
+                w₀ = add!!(w₀, w[j + 1], (sgn * Δτ)^j / jfac)
+                jfac *= (j + 1)
+            end
+            w[p + 1] = unproject!!(w[p + 1], basis(fact), view(expH, 1:K, K + p))
+            # add first correction
+            w[p + 1] = add!!(w[p + 1], residual(fact), expH[K, K + p + 1])
+            w₀ = add!!(w₀, w[p + 1], β * (sgn * Δτ)^p)
+            w[1] = w₀
 
+            # increase time step for next iteration:
+            if ω < γ
+                Δτ *= (γ / ω)^(1 / (q + 1))
+            end
+        elseif normres(fact) <= ((τ - τ₀) * η) || alg.eager
+            # Small matrix exponential and error estimation
+            H = fill!(view(HH, 1:(K + p + 1), 1:(K + p + 1)), zero(T))
+            mul!(view(H, 1:K, 1:K), rayleighquotient(fact), sgn * (τ - τ₀))
+            H[1, K + 1] = 1
+            for i in 1:p
+                H[K + i, K + i + 1] = 1
+            end
+            expH = exp(H) # LinearAlgebra.exp! is type unstable for SubArray instances
+            ϵ = abs((τ - τ₀)^p * β * normres(fact) * expH[K, K + p + 1])
+            ω = ϵ / ((τ - τ₀) * η)
+            if ω < one(ω)
                 # take time step
-                τ₀ = numiter < maxiter ? τ₀ + Δτ : τ # to avoid floating point errors
                 totalerr += ϵ
                 jfac = 1
                 for j in 1:(p - 1)
-                    w₀ = add!!(w₀, w[j + 1], (sgn * Δτ)^j / jfac)
+                    w₀ = add!!(w₀, w[j + 1], (sgn * (τ - τ₀))^j / jfac)
                     jfac *= (j + 1)
                 end
                 w[p + 1] = unproject!!(w[p + 1], basis(fact), view(expH, 1:K, K + p))
                 # add first correction
                 w[p + 1] = add!!(w[p + 1], residual(fact), expH[K, K + p + 1])
-                w₀ = add!!(w₀, w[p + 1], β * (sgn * Δτ)^p)
+                w₀ = add!!(w₀, w[p + 1], β * (sgn * (τ - τ₀))^p)
                 w[1] = w₀
-
-                # increase time step for next iteration:
-                if ω < γ
-                    Δτ *= (γ / ω)^(1 / (q + 1))
-                end
-            elseif normres(fact) <= ((τ - τ₀) * η) || alg.eager
-                # Small matrix exponential and error estimation
-                H = fill!(view(HH, 1:(K + p + 1), 1:(K + p + 1)), zero(T))
-                mul!(view(H, 1:K, 1:K), rayleighquotient(fact), sgn * (τ - τ₀))
-                H[1, K + 1] = 1
-                for i in 1:p
-                    H[K + i, K + i + 1] = 1
-                end
-                expH = exp(H) # LinearAlgebra.exp! is type unstable for SubArray instances
-                ϵ = abs((τ - τ₀)^p * β * normres(fact) * expH[K, K + p + 1])
-                ω = ϵ / ((τ - τ₀) * η)
-                if ω < one(ω)
-                    # take time step
-                    totalerr += ϵ
-                    jfac = 1
-                    for j in 1:(p - 1)
-                        w₀ = add!!(w₀, w[j + 1], (sgn * (τ - τ₀))^j / jfac)
-                        jfac *= (j + 1)
-                    end
-                    w[p + 1] = unproject!!(w[p + 1], basis(fact), view(expH, 1:K, K + p))
-                    # add first correction
-                    w[p + 1] = add!!(w[p + 1], residual(fact), expH[K, K + p + 1])
-                    w₀ = add!!(w₀, w[p + 1], β * (sgn * (τ - τ₀))^p)
-                    w[1] = w₀
-                    τ₀ = τ
-                end
-            end
-            if τ₀ >= τ
-                if totalerr <= maxerr
-                    if alg.verbosity >= STARTSTOP_LEVEL
-                        @info """expintegrate finished after $numiter iterations:
-                        * total error = $(normres2string(totalerr))
-                        * number of operations = $numops"""
-                    end
-                    return w₀, ConvergenceInfo(1, nothing, totalerr, numiter, numops)
-                else
-                    if alg.verbosity >= WARN_LEVEL
-                        @warn """expintegrate did not reach sufficiently small error after $numiter iterations:
-                        * total error = $(normres2string(totalerr))
-                        * number of operations = $numops"""
-                    end
-                    return w₀, ConvergenceInfo(0, nothing, totalerr, numiter, numops)
-                end
-            end
-            if K < krylovdim
-                fact = expand!(iter, fact; verbosity = alg.verbosity)
-                numops += 1
-            else
-                for j in 1:p
-                    w_old = w[j + 1]
-                    w_new = apply(A, w[j])
-                    numops += 1
-                    lfac = 1
-                    for l in 0:(p - j)
-                        w_new = add!!(w_new, u[j + l + 1], (sgn * τ₀)^l / lfac)
-                        lfac *= l + 1
-                    end
-                    w[j + 1] = w_new
-                    if w_old !== w_new && w_old !== w₀ && !_contains_id(w_old, u)
-                        release!(w_old)
-                    end
-                end
-                β = norm(w[p + 1])
-                if β < η && p == 1 # w₀ is fixed point of ODE
-                    if alg.verbosity >= STARTSTOP_LEVEL
-                        @info "expintegrate finished after $numiter iterations, converged to fixed point up to error = $(normres2string(totalerr))"
-                    end
-                    return w₀, ConvergenceInfo(1, nothing, β, numiter, numops)
-                end
-
-                if alg.verbosity >= EACHITERATION_LEVEL
-                    timestring = @sprintf("%.2e", τ₀)
-                    @info "expintegrate in iteration $numiter: reached time $timestring of $totaltimestring, total error = $(normres2string(totalerr))"
-                end
-
-                if alg isa Lanczos
-                    iter = LanczosIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
-                else
-                    iter = ArnoldiIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
-                end
-                fact = initialize!(iter, fact; verbosity = alg.verbosity)
-                numops += 1
-                numiter += 1
+                τ₀ = τ
             end
         end
-    finally
-        _release_fact!(fact, (w₀, u...))
-        for j in 2:(p + 1)
-            wj = w[j]
-            if wj !== w₀ && !_contains_id(wj, u)
-                release!(wj)
+        if τ₀ >= τ
+            if totalerr <= maxerr
+                if alg.verbosity >= STARTSTOP_LEVEL
+                    @info """expintegrate finished after $numiter iterations:
+                    * total error = $(normres2string(totalerr))
+                    * number of operations = $numops"""
+                end
+                return w₀, ConvergenceInfo(1, nothing, totalerr, numiter, numops)
+            else
+                if alg.verbosity >= WARN_LEVEL
+                    @warn """expintegrate did not reach sufficiently small error after $numiter iterations:
+                    * total error = $(normres2string(totalerr))
+                    * number of operations = $numops"""
+                end
+                return w₀, ConvergenceInfo(0, nothing, totalerr, numiter, numops)
             end
+        end
+        if K < krylovdim
+            fact = expand!(iter, fact; verbosity = alg.verbosity)
+            numops += 1
+        else
+            for j in 1:p
+                w_old = w[j + 1]
+                w_new = apply(A, w[j])
+                numops += 1
+                lfac = 1
+                for l in 0:(p - j)
+                    w_new = add!!(w_new, u[j + l + 1], (sgn * τ₀)^l / lfac)
+                    lfac *= l + 1
+                end
+                w[j + 1] = w_new
+                if w_old !== w_new && w_old !== w₀ && !_contains_id(w_old, u)
+                    release!(w_old)
+                end
+            end
+            β = norm(w[p + 1])
+            if β < η && p == 1 # w₀ is fixed point of ODE
+                if alg.verbosity >= STARTSTOP_LEVEL
+                    @info "expintegrate finished after $numiter iterations, converged to fixed point up to error = $(normres2string(totalerr))"
+                end
+                return w₀, ConvergenceInfo(1, nothing, β, numiter, numops)
+            end
+
+            if alg.verbosity >= EACHITERATION_LEVEL
+                timestring = @sprintf("%.2e", τ₀)
+                @info "expintegrate in iteration $numiter: reached time $timestring of $totaltimestring, total error = $(normres2string(totalerr))"
+            end
+
+            if alg isa Lanczos
+                iter = LanczosIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
+            else
+                iter = ArnoldiIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
+            end
+            fact = initialize!(iter, fact; verbosity = alg.verbosity)
+            numops += 1
+            numiter += 1
         end
     end
-    error("unreachable")
 end
