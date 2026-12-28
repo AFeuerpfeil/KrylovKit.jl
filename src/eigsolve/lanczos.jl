@@ -29,16 +29,16 @@ function eigsolve(
     HH = fill(zero(eltype(fact)), krylovdim + 1, krylovdim)
     UU = fill(zero(eltype(fact)), krylovdim, krylovdim)
 
-    converged = 0
-    local D, U, f
     return try
-        _lanczos_loop!(iter, fact, howmany, which, alg, krylovdim, maxiter, tol, HH, UU)
+        _lanczos_loop!(iter, fact, howmany, which, alg, krylovdim, maxiter, tol, HH, UU, numops, numiter)
     finally
         _release_fact!(fact)
     end
 end
 
-function _lanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::Lanczos, krylovdim::Int, maxiter::Int, tol, HH, UU)
+function _lanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::Lanczos, krylovdim::Int, maxiter::Int, tol, HH, UU, numops::Int, numiter::Int)
+    converged = 0
+    local D, U, f
     while true
         β = normres(fact)
         K = length(fact)

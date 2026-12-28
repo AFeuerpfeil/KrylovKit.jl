@@ -23,9 +23,6 @@ function eigsolve(
     numops = bs + 1 # Number of matrix-vector multiplications (for logging)
     numiter = 1
 
-    converged = 0
-    local normresiduals, D, U
-
     return try
         _blocklanczos_loop!(iter, fact, howmany, which, alg, krylovdim, maxiter, tol, verbosity, numops, numiter)
     finally
@@ -39,6 +36,8 @@ function eigsolve(
 end
 
 function _blocklanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::BlockLanczos, krylovdim::Int, maxiter::Int, tol, verbosity::Int, numops::Int, numiter::Int)
+    converged = 0
+    local normresiduals, D, U
     while true
         K = length(fact)
         β = normres(fact)

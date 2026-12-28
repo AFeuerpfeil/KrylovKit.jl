@@ -259,6 +259,7 @@ function _bischursolve_loop!(
         HH, KK, QQ, ZZ, Wᴴvv, Vᴴww, MM, MMQQ, ZZMMQQ, numiter::Int, numops::Int, v₀, w₀
     )
     converged = 0
+    V, W = basis(fact)
     local S, T, Q, Z, rV, rW, h, k, M
     while true
         βv, βw = normres(fact)

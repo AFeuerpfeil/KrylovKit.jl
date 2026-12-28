@@ -175,16 +175,16 @@ function svdsolve(
     QQ = fill(zero(eltype(fact)), krylovdim, krylovdim)
 
     # initialize storage
-    local P, Q, f, S
-    converged = 0
     return try
-        _svdsolve_loop!(iter, fact, howmany, which, alg, krylovdim, maxiter, tol, HH, PP, QQ)
+        _svdsolve_loop!(iter, fact, howmany, which, alg, krylovdim, maxiter, tol, HH, PP, QQ, numops, numiter)
     finally
         _release_fact!(fact)
     end
 end
 
-function _svdsolve_loop!(iter, fact, howmany::Int, which::Selector, alg::GKL, krylovdim::Int, maxiter::Int, tol, HH, PP, QQ)
+function _svdsolve_loop!(iter, fact, howmany::Int, which::Selector, alg::GKL, krylovdim::Int, maxiter::Int, tol, HH, PP, QQ, numops::Int, numiter::Int)
+    local P, Q, f, S
+    converged = 0
     while true
         β = normres(fact)
         K = length(fact)
