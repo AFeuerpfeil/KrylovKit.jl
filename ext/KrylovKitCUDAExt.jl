@@ -82,6 +82,7 @@ function release_scratch!(b::KrylovKit.StridedBasis)
     b.dhbuf = nothing
     b.dUbuf = nothing
     b.hUbuf = nothing
+    b.cscratch = nothing
     return b
 end
 

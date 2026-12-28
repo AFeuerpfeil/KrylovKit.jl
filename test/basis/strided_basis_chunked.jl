@@ -120,13 +120,17 @@ end
         U = Matrix(qr(randn(T, 8, 5)).Q)
         basistransform!(b, U)
         @test b.buf !== nothing && size(b.buf) == (n, c)
+        @test b.cscratch !== nothing
+        cs0 = b.cscratch
+        basistransform!(b, U)
+        @test b.cscratch === cs0 # reused across calls
         truncate!(b, 4)
         bc = copy_basis(b)
-        @test length(bc) == 4 && length(bc.chunks) == 2 && bc.buf === nothing
+        @test length(bc) == 4 && length(bc.chunks) == 2 && bc.buf === nothing && bc.cscratch === nothing
         @test all(i -> bc.chunks[i] !== b.chunks[i], 1:2)
         @test _chunked_materialize(bc) == _chunked_materialize(b)
         bd = deepcopy(b)
-        @test length(bd) == 4 && length(bd.chunks) == 2 && bd.buf === nothing
+        @test length(bd) == 4 && length(bd.chunks) == 2 && bd.buf === nothing && bd.cscratch === nothing
         @test _chunked_materialize(bd) == _chunked_materialize(b)
 
         # pop!, popfirst!, _dropfirst! across chunk boundaries
@@ -140,7 +144,7 @@ end
 
         # release_basis! clears chunks & colvecs and is idempotent
         release_basis!(b)
-        @test isempty(b.chunks) && isempty(b.colvecs) && length(b) == 0 && b.buf === nothing
+        @test isempty(b.chunks) && isempty(b.colvecs) && length(b) == 0 && b.buf === nothing && b.cscratch === nothing
         release_basis!(b)
         @test isempty(b.chunks) && length(b) == 0
     end

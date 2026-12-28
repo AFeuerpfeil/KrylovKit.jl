@@ -298,6 +298,33 @@ end
 StridedBasisSpec(; chunk_cols::Integer = 0) = StridedBasisSpec(chunk_cols)
 
 """
+    _ChunkedTransformScratch{S <: Number}
+
+Lazily allocated host workspace cached inside a chunked `StridedBasis` to avoid
+per-call allocations in `_basistransform_chunked!` (`m > chunk_cols`).
+"""
+struct _ChunkedTransformScratch{S <: Number}
+    Fmat::Matrix{S}
+    tau::Vector{S}
+    Vpanel::Matrix{S}
+    Tpanel::Matrix{S}
+    TVh::Matrix{S}
+    Rmat::Matrix{S}
+end
+
+function _ChunkedTransformScratch{S}(maxdim::Int, chunk_cols::Int) where {S <: Number}
+    pmax = min(chunk_cols, maxdim)
+    return _ChunkedTransformScratch{S}(
+        Matrix{S}(undef, maxdim, maxdim),
+        Vector{S}(undef, maxdim),
+        Matrix{S}(undef, maxdim, pmax),
+        Matrix{S}(undef, pmax, pmax),
+        Matrix{S}(undef, pmax, maxdim),
+        Matrix{S}(undef, maxdim, maxdim),
+    )
+end
+
+"""
     StridedBasis{T, S, M, P, W, H, B} <: Basis{T}
 
 Preallocated Krylov basis storing up to `maxdim` vectors as columns of one contiguous
@@ -339,6 +366,7 @@ mutable struct StridedBasis{
     hUbuf::Union{Nothing, Matrix{S}}
     chunk_cols::Int
     chunks::Vector{M}
+    cscratch::Union{Nothing, _ChunkedTransformScratch{S}}
 end
 
 function _normalize_weights(data::AbstractMatrix{S}, weights::Nothing) where {S <: Number}
@@ -393,7 +421,7 @@ function StridedBasis(
     B = typeof(similar(data, S, 0))
     return StridedBasis{T, S, M, P, typeof(w), typeof(hbuf_val), B}(
         data, k, maxdim, proto, colvecs, w, hbuf_val, nothing, nothing, nothing, nothing, nothing,
-        0, M[]
+        0, M[], nothing
     )
 end
 
@@ -424,7 +452,7 @@ function _chunked_strided_basis(
     B = typeof(similar(data0, S, 0))
     return StridedBasis{T, S, M, P, typeof(w), typeof(hbuf_val), B}(
         data0, 0, maxdim, proto, colvecs, w, hbuf_val, nothing, nothing, nothing, nothing, nothing,
-        chunk_cols, chunks
+        chunk_cols, chunks, nothing
     )
 end
 
@@ -607,7 +635,7 @@ function _copy_strided_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, 
         nb = StridedBasis{T, S, M, P, W, H, B}(
             newdata0, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
             newhbuf, nothing, nothing, nothing, nothing, nothing,
-            b.chunk_cols, newchunks
+            b.chunk_cols, newchunks, nothing
         )
         if b.k > 0
             c = b.chunk_cols
@@ -640,7 +668,7 @@ function _copy_strided_basis(b::StridedBasis{T, S, M, P, W, H, B}) where {T, S, 
     return StridedBasis{T, S, M, P, W, H, B}(
         newdata, b.k, b.maxdim, b.proto, newcolvecs, b.weights,
         newhbuf, nothing, nothing, nothing, nothing, nothing,
-        0, M[]
+        0, M[], nothing
     )
 end
 
@@ -1292,7 +1320,16 @@ Replace `b[1:n]` with `b[1:m] * U` where `(m, n) = size(U)`, `m == length(b)`, `
 Uses lazily allocated `b.buf` and ALWAYS copies back into `b.data[:, 1:n]` (no pointer swap).
 Leaves `length(b) == m` unchanged (callers overwrite `b[keep+1]` then call `shrink!`).
 """
-function _upload_small_mat!(dUbuf::AbstractMatrix{S}, H::Matrix{S}) where {S}
+@inline function _ensure_cscratch!(b::StridedBasis{<:Any, S}) where {S}
+    cs = b.cscratch
+    if cs === nothing
+        cs = _ChunkedTransformScratch{S}(b.maxdim, b.chunk_cols)
+        b.cscratch = cs
+    end
+    return cs::_ChunkedTransformScratch{S}
+end
+
+function _upload_small_mat!(dUbuf::AbstractMatrix{S}, H::AbstractMatrix{S}) where {S}
     r, c = size(H)
     vdU = vec(dUbuf)
     vdUv = view(vdU, 1:(r * c))
@@ -1311,8 +1348,8 @@ end
 # Bounded-scratch in-place `V[:, 1:n] <- V[:, 1:m] * U` (`n <= m == b.k`) for chunked
 # `StridedBasis` using only one chunk-sized scratch buffer `b.buf` (`n_rows × c`).
 # Factors `U = Q * [R; 0]` on host via `LAPACK.geqrf!`, applies `Q` via panel-blocked
-# Householder (`LAPACK.larft!`, panel width `p <= c`) and then `R` (upper triangular)
-# in reverse chunk order.
+# Householder (forward columnwise compact WY `Tpanel`, panel width `p <= c`) and then
+# `R` (upper triangular) in reverse chunk order.
 function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatrix) where {S, M}
     m, n = size(U)
     c = b.chunk_cols
@@ -1357,20 +1394,33 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
     if !(S <: LinearAlgebra.BlasFloat)
         return _generic_basistransform!(b, U)
     end
-    Fmat = Matrix{S}(undef, m, n)
+    cs = _ensure_cscratch!(b)
+    Fmat = reshape(view(vec(cs.Fmat), 1:(m * n)), m, n)
+    tau = view(cs.tau, 1:n)
+    dUbuf = is_dev ? _ensure_dUbuf!(b) : nothing
     if _is_device_matrix(U)
-        Uh = Array(U)
-        @inbounds for j in 1:n, i in 1:m
-            Fmat[i, j] = convert(S, Uh[i, j])
+        if eltype(U) === S
+            copyto!(Fmat, U)
+        elseif is_dev
+            vdU = vec(dUbuf::M)
+            vdUv = view(vdU, 1:(m * n))
+            Us = reshape(vdUv, m, n)
+            Us .= U
+            copyto!(Fmat, Us)
+            _release_small_mat!(dUbuf, Us, vdU, vdUv)
+        else
+            Uh = Array(U)
+            @inbounds for j in 1:n, i in 1:m
+                Fmat[i, j] = convert(S, Uh[i, j])
+            end
         end
     else
         @inbounds for j in 1:n, i in 1:m
             Fmat[i, j] = convert(S, U[i, j])
         end
     end
-    _, tau = LinearAlgebra.LAPACK.geqrf!(Fmat)
+    LinearAlgebra.LAPACK.geqrf!(Fmat, tau)
     buf = _ensure_buf!(b)
-    dUbuf = is_dev ? _ensure_dUbuf!(b) : nothing
 
     # Step 1: apply Q = H_1 ... H_n on the right in panels of width p <= c.
     # For each panel j0:j1, H_{j0}...H_{j1} = I - Vpanel * Tpanel * Vpanel'.
@@ -1379,17 +1429,19 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
     while j0 <= n
         j1 = min(j0 + c - 1, n)
         p = j1 - j0 + 1
-        tau_sub = tau[j0:j1]
+        tau_sub = view(tau, j0:j1)
         if !all(iszero, tau_sub)
             len = m - j0 + 1
-            Vpanel = zeros(S, len, p)
+            Vpanel = reshape(view(vec(cs.Vpanel), 1:(len * p)), len, p)
+            fill!(Vpanel, zero(S))
             @inbounds for jj in 1:p
                 Vpanel[jj, jj] = one(S)
                 for ii in (jj + 1):len
                     Vpanel[ii, jj] = Fmat[j0 + ii - 1, j0 + jj - 1]
                 end
             end
-            Tpanel = zeros(S, p, p)
+            Tpanel = reshape(view(vec(cs.Tpanel), 1:(p * p)), p, p)
+            fill!(Tpanel, zero(S))
             @inbounds for jj in 1:p
                 tj = tau_sub[jj]
                 Tpanel[jj, jj] = tj
@@ -1411,7 +1463,8 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
                     end
                 end
             end
-            TVh = Matrix{S}(LinearAlgebra.UpperTriangular(Tpanel) * Vpanel')
+            TVh = reshape(view(vec(cs.TVh), 1:(p * len)), p, len)
+            mul!(TVh, LinearAlgebra.UpperTriangular(Tpanel), Vpanel')
             W = view(buf, :, 1:p)
             ci_lo = fld(j0 - 1, c) + 1
             ci_hi = fld(m - 1, c) + 1
@@ -1459,7 +1512,15 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
     end
 
     # Step 2: apply upper-triangular R = triu(Fmat[1:n, 1:n]) in reverse chunk order.
-    Rmat = LinearAlgebra.triu(Fmat[1:n, 1:n])
+    Rmat = reshape(view(vec(cs.Rmat), 1:(n * n)), n, n)
+    @inbounds for j in 1:n
+        for i in 1:j
+            Rmat[i, j] = Fmat[i, j]
+        end
+        for i in (j + 1):n
+            Rmat[i, j] = zero(S)
+        end
+    end
     ci_max = fld(n - 1, c) + 1
     if is_dev
         dR, vdUr, vdUvr = _upload_small_mat!(dUbuf::M, Rmat)
@@ -1656,6 +1717,7 @@ end
     b.dhbuf = nothing
     b.dUbuf = nothing
     b.hUbuf = nothing
+    b.cscratch = nothing
     empty!(b.colvecs)
     b.k = 0
     return nothing
