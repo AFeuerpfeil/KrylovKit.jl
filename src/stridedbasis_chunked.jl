@@ -132,12 +132,11 @@ end
     return cs::_ChunkedTransformScratch{S}
 end
 
-function _upload_small_mat!(dUbuf::AbstractMatrix{S}, H::AbstractMatrix{S}) where {S}
-    r, c = size(H)
+function _upload_small_mat!(dUbuf::AbstractMatrix{S}, H_raw::Matrix{S}, r::Int, c::Int) where {S}
     vdU = vec(dUbuf)
     vdUv = view(vdU, 1:(r * c))
     dM = reshape(vdUv, r, c)
-    copyto!(dM, H)
+    copyto!(dM, 1, H_raw, 1, r * c)
     return dM, vdU, vdUv
 end
 
@@ -202,14 +201,14 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
     tau = view(cs.tau, 1:n)
     dUbuf = is_dev ? _ensure_dUbuf!(b) : nothing
     if _is_device_matrix(U)
-        if eltype(U) === S
-            copyto!(Fmat, U)
+        if eltype(U) === S && U isa DenseMatrix
+            copyto!(cs.Fmat, 1, U, 1, m * n)
         elseif is_dev
             vdU = vec(dUbuf::M)
             vdUv = view(vdU, 1:(m * n))
             Us = reshape(vdUv, m, n)
             Us .= U
-            copyto!(Fmat, Us)
+            copyto!(cs.Fmat, 1, vdUv, 1, m * n)
             _release_small_mat!(dUbuf, Us, vdU, vdUv)
         else
             Uh = Array(U)
@@ -272,7 +271,7 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
             ci_lo = fld(j0 - 1, c) + 1
             ci_hi = fld(m - 1, c) + 1
             if is_dev
-                dVp, vdU1, vdUv1 = _upload_small_mat!(dUbuf::M, Vpanel)
+                dVp, vdU1, vdUv1 = _upload_small_mat!(dUbuf::M, cs.Vpanel, len, p)
                 for ci in ci_lo:ci_hi
                     ch = @inbounds b.chunks[ci]
                     loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), j0, m)
@@ -282,7 +281,7 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
                     _release_derived!(ch, Vc)
                 end
                 _release_small_mat!(dUbuf, dVp, vdU1, vdUv1)
-                dTVh, vdU2, vdUv2 = _upload_small_mat!(dUbuf::M, TVh)
+                dTVh, vdU2, vdUv2 = _upload_small_mat!(dUbuf::M, cs.TVh, p, len)
                 for ci in ci_lo:ci_hi
                     ch = @inbounds b.chunks[ci]
                     loc_r, out_r = _chunk_segment(c, ci, size(ch, 2), j0, m)
@@ -326,7 +325,7 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
     end
     ci_max = fld(n - 1, c) + 1
     if is_dev
-        dR, vdUr, vdUvr = _upload_small_mat!(dUbuf::M, Rmat)
+        dR, vdUr, vdUvr = _upload_small_mat!(dUbuf::M, cs.Rmat, n, n)
         for ci_out in ci_max:-1:1
             ch_out = @inbounds b.chunks[ci_out]
             out_glo = (ci_out - 1) * c + 1
