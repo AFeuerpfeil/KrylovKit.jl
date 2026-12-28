@@ -108,6 +108,8 @@ function _exp_augmented(H::AbstractMatrix{T}, K::Int, p::Int) where {T <: Linear
     # scaling-and-squaring in exp! (amplifying roundoff for si ≲ 62 and overflowing
     # Int64 2^si for si >= 63). Applying the exact diagonal similarity
     # diag(I_K, s * I_{p + 1}) keeps the balanced coupling at 1.
+    # For `Lanczos`, `rayleighquotient(fact)` is real `SymTridiagonal` (times `sgn * Δτ`),
+    # so `gebal!` yields `sc == 1` and callers bypass this helper.
     M = Matrix(H)
     ilo, ihi, sc = LAPACK.gebal!('B', M)
     r = findfirst(!iszero, view(M, 1:K, K + 1))
@@ -118,6 +120,8 @@ function _exp_augmented(H::AbstractMatrix{T}, K::Int, p::Int) where {T <: Linear
     end
     expH = LinearAlgebra.exp!(M)
     if zero(s) < s < one(s)
+        # Note: for extreme `s` (especially in `Float32`), tiny entries can underflow to
+        # zero during `exp!`'s internal unbalancing before being scaled back by `inv(s)`.
         rmul!(view(expH, 1:K, (K + 1):(K + p + 1)), inv(s))
     end
     return expH
@@ -237,7 +241,7 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
             for i in 1:p
                 H[K + i, K + i + 1] = 1
             end
-            expH = _exp_augmented(H, K, p)
+            expH = alg isa Lanczos ? exp(H) : _exp_augmented(H, K, p)
             ϵ = abs(Δτ^p * β * normres(fact) * expH[K, K + p + 1])
             ω = ϵ / (Δτ * η)
 
@@ -252,7 +256,7 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
                 for i in 1:p
                     H[K + i, K + i + 1] = 1
                 end
-                expH = _exp_augmented(H, K, p)
+                expH = alg isa Lanczos ? exp(H) : _exp_augmented(H, K, p)
                 ϵ = abs(Δτ^p * β * normres(fact) * expH[K, K + p + 1])
                 ω = ϵ / (Δτ * η)
                 q = max(zero(q), log(ϵ / ϵ_prev) / log(Δτ / Δτ_prev) - 1)
@@ -284,7 +288,7 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
             for i in 1:p
                 H[K + i, K + i + 1] = 1
             end
-            expH = _exp_augmented(H, K, p)
+            expH = alg isa Lanczos ? exp(H) : _exp_augmented(H, K, p)
             ϵ = abs((τ - τ₀)^p * β * normres(fact) * expH[K, K + p + 1])
             ω = ϵ / ((τ - τ₀) * η)
             if ω < one(ω)

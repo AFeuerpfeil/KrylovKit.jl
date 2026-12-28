@@ -234,5 +234,14 @@ end
         y, info = exponentiate(A, one(T), x)
         @test info.converged == 1
         @test y ≈ y_exact rtol = 10 * eps(real(T))
+
+        # Also exercise p = 2 (full (1:K, K+1:K+p+1) rescaling and J_p invariance).
+        u0 = T[0, 0, 0, 1]
+        y1 = T[1, 0, 0, 0]
+        y2 = T[0, 1, 0, 1]
+        yp_exact = exp(A) * u0 + ϕ(A, y1, 1) + ϕ(A, y2, 2)
+        yp, infop = expintegrator(A, one(T), u0, y1, y2)
+        @test infop.converged == 1
+        @test yp ≈ yp_exact rtol = 10 * eps(real(T))
     end
 end
