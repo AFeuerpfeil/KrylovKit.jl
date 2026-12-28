@@ -75,7 +75,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
     end
 end
 
-function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany, howmany′, which, alg, krylovdim, maxiter, tol, T, ρ, vold, v, bv, r, α, β, K, values, vectors, residuals, normresiduals, converged, numiter, numops)
+function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int, which::Selector, alg::GolubYe, krylovdim::Int, maxiter::Int, tol, ::Type{T}, ρ, vold, v, bv, r, α, β, K::Int, values, vectors, residuals, normresiduals, converged::Int, numiter::Int, numops::Int) where {T}
     while true
         β = norm(r)
         if β <= tol && K < howmany′

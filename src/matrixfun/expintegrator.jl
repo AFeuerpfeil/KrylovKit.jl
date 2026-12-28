@@ -190,7 +190,7 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     end
 end
 
-function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
+function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, ::Type{S}, maxiter::Int, krylovdim::Int, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops::Int, numiter::Int, alg) where {T, S}
     while true
         K = length(fact)
         V = basis(fact)

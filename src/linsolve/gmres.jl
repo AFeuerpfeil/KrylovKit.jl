@@ -107,6 +107,7 @@ function _gmres_loop!(
     fact_released = false
     r_released = false
     converged = 0
+    S = typeof(β)
     while true # restart loop
         # Release the idle outer residual `r` during the inner Arnoldi loop when its
         # storage is actually reclaimable and it is not aliased with caller inputs, `x`,
