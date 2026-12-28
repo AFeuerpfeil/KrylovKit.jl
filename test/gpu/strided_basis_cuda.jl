@@ -25,6 +25,38 @@ function _gpu_real_nonsym_complex_eigs(m::Int)
     return Q * B * Q'
 end
 
+@testset "KrylovKitCUDAExt compat shim layout validation" begin
+    ext = Base.get_extension(KrylovKit, :KrylovKitCUDAExt)
+    @test ext !== nothing
+    a = CUDA.zeros(Float32, 8, 2)
+    c1 = view(a, :, 1)
+    c2 = view(a, :, 2)
+    @test hasfield(typeof(a), :data)
+    @test hasfield(typeof(a), :offset)
+    @test hasfield(typeof(a), :maxsize)
+    d = getfield(a, :data)
+    @test hasfield(typeof(d), :rc)
+    rc = getfield(d, :rc)
+    @test hasfield(typeof(rc), :count)
+    @test ext._cu_offset(a) == 0
+    @test ext._cu_offset(c1) == 0
+    @test ext._cu_offset(c2) == 8 * sizeof(Float32)
+    @test ext._cu_maxsize(a) == sizeof(a)
+    @test ext._cu_maxsize(c1) == sizeof(a)
+    @test ext._cu_refcount(a) == 3
+    @test ext._cu_same_storage(a, c1)
+    @test !ext._cu_is_owned_fullspan(a)
+    @test !ext._cu_is_owned_fullspan(c1)
+    solo = CUDA.zeros(Float32, 4)
+    @test ext._cu_is_owned_fullspan(solo)
+    CUDA.unsafe_free!(c1)
+    CUDA.unsafe_free!(c2)
+    @test ext._cu_refcount(a) == 1
+    @test ext._cu_is_owned_fullspan(a)
+    CUDA.unsafe_free!(a)
+    CUDA.unsafe_free!(solo)
+end
+
 @testset "KrylovKitCUDAExt device traits & view offsets" begin
     dM = CUDA.zeros(Float32, 16, 4)
     @test _is_device_matrix(dM)

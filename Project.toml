@@ -21,7 +21,7 @@ KrylovKitCUDAExt = "CUDA"
 KrylovKitChainRulesCoreExt = "ChainRulesCore"
 
 [compat]
-CUDA = "5, 6"
+CUDA = "6"
 ChainRulesCore = "1"
 LinearAlgebra = "1"
 Printf = "1"
