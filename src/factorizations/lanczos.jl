@@ -41,17 +41,6 @@ copy_factorization(state::LanczosFactorization) = LanczosFactorization(
     state.k, copy_basis(state.V), copy(state.αs), copy(state.βs), deepcopy(state.r)
 )
 
-@inline function _release_fact!(state::LanczosFactorization, keeps::Tuple = ())
-    V = state.V
-    old_r = state.r
-    r_aliased = _basis_contains_ref(V, old_r)
-    release_basis!(V)
-    if !r_aliased && !_contains_id(old_r, keeps)
-        release!(old_r)
-    end
-    return nothing
-end
-
 Base.length(F::LanczosFactorization) = F.k
 Base.sizehint!(F::LanczosFactorization, n) = begin
     sizehint!(F.V, n)

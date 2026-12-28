@@ -40,17 +40,6 @@ copy_factorization(state::ArnoldiFactorization) = ArnoldiFactorization(
     state.k, copy_basis(state.V), copy(state.H), deepcopy(state.r)
 )
 
-@inline function _release_fact!(state::ArnoldiFactorization, keeps::Tuple = ())
-    V = state.V
-    old_r = state.r
-    r_aliased = _basis_contains_ref(V, old_r)
-    release_basis!(V)
-    if !r_aliased && !_contains_id(old_r, keeps)
-        release!(old_r)
-    end
-    return nothing
-end
-
 Base.length(F::ArnoldiFactorization) = F.k
 Base.sizehint!(F::ArnoldiFactorization, n) = begin
     sizehint!(F.V, n)

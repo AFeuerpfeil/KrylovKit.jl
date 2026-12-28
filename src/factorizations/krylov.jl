@@ -132,3 +132,25 @@ function Base.iterate(F::KrylovFactorization, ::Val{:rayleighextension})
     return (rayleighextension(F), Val(:done))
 end
 Base.iterate(F::KrylovFactorization, ::Val{:done}) = nothing
+
+@inline _fact_bases(state::KrylovFactorization) = (state.V,)
+@inline _fact_residual(state::KrylovFactorization) = state.r
+@inline _any_basis_contains_ref(::Tuple{}, r) = false
+@inline _any_basis_contains_ref(bases::Tuple, r) =
+    _basis_contains_ref(first(bases), r) || _any_basis_contains_ref(Base.tail(bases), r)
+@inline _release_bases!(::Tuple{}) = nothing
+@inline function _release_bases!(bases::Tuple)
+    release_basis!(first(bases))
+    return _release_bases!(Base.tail(bases))
+end
+
+@inline function _release_fact!(state, keeps::Tuple = ())
+    bases = _fact_bases(state)
+    old_r = _fact_residual(state)
+    r_aliased = _any_basis_contains_ref(bases, old_r)
+    _release_bases!(bases)
+    if !r_aliased && !_contains_id(old_r, keeps)
+        release!(old_r)
+    end
+    return nothing
+end

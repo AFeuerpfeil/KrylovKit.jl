@@ -43,18 +43,8 @@ copy_factorization(state::GKLFactorization) = GKLFactorization(
     copy(state.αs), copy(state.βs), deepcopy(state.r)
 )
 
-@inline function _release_fact!(state::GKLFactorization, keeps::Tuple = ())
-    U = state.U
-    V = state.V
-    old_r = state.r
-    r_aliased = _basis_contains_ref(U, old_r) || _basis_contains_ref(V, old_r)
-    release_basis!(U)
-    release_basis!(V)
-    if !r_aliased && !_contains_id(old_r, keeps)
-        release!(old_r)
-    end
-    return nothing
-end
+@inline _fact_bases(state::GKLFactorization) = (state.U, state.V)
+@inline _fact_residual(state::GKLFactorization) = state.r
 
 Base.length(F::GKLFactorization) = F.k
 Base.sizehint!(F::GKLFactorization, n) = begin
