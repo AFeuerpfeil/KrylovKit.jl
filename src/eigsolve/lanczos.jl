@@ -28,15 +28,44 @@ function eigsolve(
     # allocate storage
     HH = fill(zero(eltype(fact)), krylovdim + 1, krylovdim)
     UU = fill(zero(eltype(fact)), krylovdim, krylovdim)
+    dvbuf = Vector{eltype(fact)}(undef, krylovdim)
+    evbuf = Vector{eltype(fact)}(undef, max(krylovdim - 1, 0))
+
+    # Solve-local vector recycling pool (mirrors Arnoldi `_schursolve`)
+    V0 = basis(fact)
+    VT = eltype(V0)
+    r0 = residual(fact)
+    inplace_op = _supports_inplace_apply(A, r0)
+    is_gpu_like = _releases_storage(r0)
+    if inplace_op && maxiter > 1
+        pool_cap = V0 isa OrthonormalBasis ? krylovdim : 1
+        pool = sizehint!(Vector{VT}(), pool_cap)
+    elseif inplace_op && copies_on_push(typeof(V0))
+        pool_cap = 1
+        pool = sizehint!(Vector{VT}(), 1)
+    elseif !is_gpu_like && maxiter > 1 && V0 isa OrthonormalBasis
+        pool_cap = krylovdim
+        pool = sizehint!(Vector{VT}(), pool_cap)
+    else
+        pool_cap = 0
+        pool = nothing
+    end
 
     return try
-        _lanczos_loop!(iter, fact, howmany, which, alg, krylovdim, maxiter, tol, HH, UU, numops, numiter)
+        _lanczos_loop!(
+            iter, fact, howmany, which, alg, krylovdim, maxiter, tol,
+            HH, UU, dvbuf, evbuf, numops, numiter, pool, pool_cap
+        )
     finally
+        _pool_drain!(pool)
         _release_fact!(fact)
     end
 end
 
-function _lanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::Lanczos, krylovdim::Int, maxiter::Int, tol, HH, UU, numops::Int, numiter::Int)
+function _lanczos_loop!(
+        iter, fact, howmany::Int, which::Selector, alg::Lanczos, krylovdim::Int, maxiter::Int,
+        tol, HH, UU, dvbuf, evbuf, numops::Int, numiter::Int, pool, pool_cap::Int
+    )
     converged = 0
     local D, U, f
     while true
@@ -61,7 +90,9 @@ function _lanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::Lanczos,
                 converged = Int(β <= tol)
             else
                 if K < krylovdim
-                    T = deepcopy(T)
+                    dv = copyto!(view(dvbuf, 1:K), T.dv)
+                    ev = copyto!(view(evbuf, 1:(K - 1)), T.ev)
+                    T = SymTridiagonal(dv, ev)
                 end
                 D, U = tridiageigh!(T, U)
                 by, rev = eigsort(which)
@@ -82,7 +113,7 @@ function _lanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::Lanczos,
         end
 
         if K < krylovdim # expand Krylov factorization
-            fact = expand!(iter, fact; verbosity = alg.verbosity)
+            fact = expand!(iter, fact; verbosity = alg.verbosity, pool = pool, pool_cap = pool_cap)
             numops += 1
         else ## shrink and restart
             if numiter == maxiter
@@ -113,14 +144,14 @@ function _lanczos_loop!(iter, fact, howmany::Int, which::Selector, alg::Lanczos,
 
             # Update B by applying U using Householder reflections
             B = basis(fact)
-            B = basistransform!(B, view(U, :, 1:keep))
+            B = _basistransform!(B, view(U, :, 1:keep), pool, pool_cap)
             r = residual(fact)
             r_scaled = scale!!(r, 1 / β)
-            _replace_slot!(B, keep + 1, r_scaled)
-            r_scaled !== r && !_basis_contains_ref(B, r_scaled) && release!(r_scaled)
+            _replace_slot!(B, keep + 1, r_scaled, pool, pool_cap)
+            r_scaled !== r && !_basis_contains_ref(B, r_scaled) && _pool_release!(pool, r_scaled, pool_cap)
 
-            # Shrink Lanczos factorization (`shrink!` releases `r` if unaliased)
-            fact = shrink!(fact, keep; verbosity = alg.verbosity)
+            # Shrink Lanczos factorization (`shrink!` releases/pools `r` if unaliased)
+            fact = shrink!(fact, keep; verbosity = alg.verbosity, pool = pool, pool_cap = pool_cap)
             numiter += 1
         end
     end

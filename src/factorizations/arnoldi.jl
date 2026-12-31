@@ -169,7 +169,11 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     T = typeof(α) # scalar type of the Rayleigh quotient
     # this line determines the vector type that we will henceforth use
     # vector scalar type can be different from `T`, e.g. for real inner products
-    v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
+    if typeof(x₀) == typeof(Ax₀) && scalartype(typeof(x₀)) == promote_type(scalartype(typeof(x₀)), T)
+        v = scale(x₀, 1 / β₀)
+    else
+        v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
+    end
     if typeof(Ax₀) != typeof(v)
         r = add!!(zerovector(v), Ax₀, 1 / β₀)
         _release_if_unaliased!(Ax₀, (x₀, v, r))
@@ -197,6 +201,7 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     end
     V = allocate_basis(iter.basis, v, iter.maxdim)
     push!(V, v)
+    copies_on_push(typeof(V)) && !(V isa StridedBasis) && _release_if_unaliased!(v, (x₀, r))
     H = T[α, β]
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"

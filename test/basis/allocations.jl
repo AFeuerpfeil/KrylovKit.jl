@@ -188,4 +188,17 @@ end
     ae5 = @allocated eigsolve(A, b, 3, :LM, alg_e5)
     # Without reuse, 4 restarts allocate ~4 * (4 expand + 6 basistransform!) = 40 vectors.
     @test (ae5 - ae1) / vbytes < 10.0
+
+    # Lanczos eigsolve restarts reuse basis & basistransform! slots
+    A_sym = SymTridiagonal(d0, fill(-0.5, n - 1))
+    for bspec in (KrylovKit.OrthonormalBasisSpec(), StridedBasisSpec())
+        # Use maxiter = 2 vs 6 so StridedBasis lazy basistransform! scratch is included in both
+        alg_l2 = Lanczos(; krylovdim = 10, maxiter = 2, tol = 1.0e-14, basis = bspec, verbosity = SILENT_LEVEL)
+        alg_l6 = Lanczos(; krylovdim = 10, maxiter = 6, tol = 1.0e-14, basis = bspec, verbosity = SILENT_LEVEL)
+        eigsolve(A_sym, b, 3, :SR, alg_l2)
+        eigsolve(A_sym, b, 3, :SR, alg_l6)
+        al2 = @allocated eigsolve(A_sym, b, 3, :SR, alg_l2)
+        al6 = @allocated eigsolve(A_sym, b, 3, :SR, alg_l6)
+        @test (al6 - al2) / vbytes < 10.0
+    end
 end

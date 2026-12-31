@@ -1062,6 +1062,37 @@ end
         @test vals_ip == vals_ref
         @test all(reinterpret.(UInt64, real.(vi.data)) == reinterpret.(UInt64, real.(vr.data)) for (vi, vr) in zip(vecs_ip, vecs_ref))
 
+        # 4b. Lanczos eigsolve with in-place op (OrthonormalBasis + CopyInBasisSpec)
+        A_sym = (A_nsr + A_nsr') / 2
+        f_sym_oop = v -> _cv_new(A_sym * _cv_check(v))
+        _cv_reset!()
+        op_l = InplaceCountingOp(A_sym; poison_check = true)
+        x0 = _cv_new(copy(x0_raw))
+        vals_lip, vecs_lip, info_l = eigsolve(op_l, x0, 3, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        n_l_ip = _CV_NEXT_ID[]
+        @test info_l.converged >= 3 && op_l.inplace_calls[] > 10
+        @test _assert_safety((x0,), (vecs_lip, info_l.residual)) > 0
+
+        _cv_reset!()
+        vals_lref, vecs_lref, _ = eigsolve(f_sym_oop, _cv_new(copy(x0_raw)), 3, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test n_l_ip < _CV_NEXT_ID[]
+        @test vals_lip == vals_lref
+        @test all(reinterpret.(UInt64, vi.data) == reinterpret.(UInt64, vr.data) for (vi, vr) in zip(vecs_lip, vecs_lref))
+
+        # 4c. CopyInBasisSpec initialize releases temp `v` after `push!(V, v)` (Lanczos & Arnoldi)
+        for IterType in (LanczosIterator, ArnoldiIterator)
+            _cv_reset!()
+            x0 = _cv_new(copy(x0_raw))
+            it = IterType(f_sym_oop, x0; basis = CopyInBasisSpec(), maxdim = 6)
+            fact = initialize(it; verbosity = SILENT_LEVEL)
+            # `v` created in initialize must be released after push! into CopyInBasis
+            @test count(w -> w.released, values(_CV_REGISTRY)) >= 1
+            @test !x0.released && !fact.r.released
+            KrylovKit._release_fact!(fact)
+            @test !x0.released
+            @test all(w -> w.release_count <= 1, values(_CV_REGISTRY))
+        end
+
         # 5. _apply_inplace! declining (returning nothing) and returning fresh vector (w !== y)
         for (dec, fresh) in ((true, false), (false, true))
             _cv_reset!()

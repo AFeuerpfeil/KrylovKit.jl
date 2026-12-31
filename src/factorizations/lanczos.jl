@@ -225,7 +225,11 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
     T = typeof(α) # scalar type of the Rayleigh quotient
     # this line determines the vector type that we will henceforth use
     # vector scalar type can be different from `T`, e.g. for real inner products
-    v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
+    if typeof(x₀) == typeof(Ax₀) && scalartype(typeof(x₀)) == promote_type(scalartype(typeof(x₀)), T)
+        v = scale(x₀, 1 / β₀)
+    else
+        v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
+    end
     if typeof(Ax₀) != typeof(v)
         r = add!!(zerovector(v), Ax₀, 1 / β₀)
         _release_if_unaliased!(Ax₀, (x₀, v, r))
@@ -254,6 +258,7 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, zero(β), β)
     V = allocate_basis(iter.basis, v, iter.keepvecs ? iter.maxdim : 2)
     push!(V, v)
+    copies_on_push(typeof(V)) && !(V isa StridedBasis) && _release_if_unaliased!(v, (x₀, r))
     αs = [real(α)]
     βs = [β]
     if verbosity > EACHITERATION_LEVEL
@@ -263,18 +268,24 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
 end
 function initialize!(
         iter::LanczosIterator, state::LanczosFactorization;
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        pool = nothing, pool_cap::Int = typemax(Int)
     )
     x₀ = iter.x₀
     V = state.V
     old_r = state.r
     r_aliased = _basis_contains_ref(V, old_r)
-    truncate!(V, 1)
+    _truncate!(V, 1, pool, pool_cap)
     αs = empty!(state.αs)
     βs = empty!(state.βs)
 
     setscaled!(V, 1, x₀, 1 / norm(x₀))
-    w = apply(iter.operator, V[1])
+    old_r_recycled = false
+    if !r_aliased && pool !== nothing && old_r !== x₀ && !_basis_contains_ref(V, old_r)
+        _pool_release!(pool, old_r, pool_cap)
+        old_r_recycled = true
+    end
+    w = _apply_with_pool(iter.operator, V[1], pool)
     r, α = orthogonalize!!(w, V[1], iter.orth)
     β = norm(r)
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, zero(β), β)
@@ -283,7 +294,7 @@ function initialize!(
     push!(αs, real(α))
     push!(βs, β)
     state.r = r
-    if !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
+    if !old_r_recycled && !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
         release!(old_r)
     end
     if verbosity > EACHITERATION_LEVEL
@@ -293,13 +304,19 @@ function initialize!(
 end
 function expand!(
         iter::LanczosIterator, state::LanczosFactorization;
-        verbosity::Int = KrylovDefaults.verbosity[]
+        verbosity::Int = KrylovDefaults.verbosity[],
+        pool = nothing, pool_cap::Int = typemax(Int)
     )
     βold = normres(state)
     V = state.V
     r = state.r
     pushscaled!!(V, r, 1 / βold)
-    r_new, α, β = lanczosrecurrence(iter.operator, V, βold, iter.orth)
+    r_recycled = false
+    if pool !== nothing && r !== iter.x₀ && !_basis_contains_ref(V, r)
+        _pool_release!(pool, r, pool_cap)
+        r_recycled = true
+    end
+    r_new, α, β = lanczosrecurrence(iter.operator, V, βold, iter.orth, pool)
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, βold, β)
 
     αs = push!(state.αs, real(α))
@@ -309,22 +326,26 @@ function expand!(
 
     state.k += 1
     state.r = r_new
-    if r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
-        release!(r)
+    if !r_recycled && r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
+        _pool_release!(pool, r, pool_cap)
     end
     if verbosity > EACHITERATION_LEVEL
         @info "Lanczos expansion to dimension $(state.k): subspace normres = $(normres2string(β))"
     end
     return state
 end
-function shrink!(state::LanczosFactorization, k; verbosity::Int = KrylovDefaults.verbosity[])
+function shrink!(
+        state::LanczosFactorization, k;
+        verbosity::Int = KrylovDefaults.verbosity[],
+        pool = nothing, pool_cap::Int = typemax(Int)
+    )
     length(state) == length(state.V) ||
         error("we cannot shrink LanczosFactorization without keeping Lanczos vectors")
     length(state) <= k && return state
     V = state.V
     old_r = state.r
     r_aliased = _basis_contains_ref(V, old_r)
-    truncate!(V, k + 1)
+    _truncate!(V, k + 1, pool, pool_cap)
     r = pop!(V)
     resize!(state.αs, k)
     resize!(state.βs, k)
@@ -335,36 +356,36 @@ function shrink!(state::LanczosFactorization, k; verbosity::Int = KrylovDefaults
     end
     r_new = scale!!(r, β)
     state.r = r_new
-    _release_if_unaliased!(r, (r_new,))
+    r !== r_new && _pool_release!(pool, r, pool_cap)
     if !r_aliased && old_r !== r && old_r !== r_new && !_basis_contains_ref(V, old_r)
-        release!(old_r)
+        _pool_release!(pool, old_r, pool_cap)
     end
     return state
 end
 
 # Exploit hermiticity to "simplify" orthonormalization process:
 # Lanczos three-term recurrence relation
-function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt)
+function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt, pool = nothing)
     v = V[end]
-    w = apply(operator, v)
+    w = _apply_with_pool(operator, v, pool)
     α = inner(v, w)
     w = add!!(w, V[end - 1], -β)
     w = add!!(w, v, -α)
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt)
+function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt, pool = nothing)
     v = V[end]
-    w = apply(operator, v)
+    w = _apply_with_pool(operator, v, pool)
     w = add!!(w, V[end - 1], -β)
     α = inner(v, w)
     w = add!!(w, v, -α)
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt2)
+function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt2, pool = nothing)
     v = V[end]
-    w = apply(operator, v)
+    w = _apply_with_pool(operator, v, pool)
     α = inner(v, w)
     w = add!!(w, V[end - 1], -β)
     w = add!!(w, v, -α)
@@ -374,9 +395,9 @@ function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt2)
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt2)
+function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt2, pool = nothing)
     v = V[end]
-    w = apply(operator, v)
+    w = _apply_with_pool(operator, v, pool)
     w = add!!(w, V[end - 1], -β)
     w, α = orthogonalize!!(w, v, ModifiedGramSchmidt())
 
@@ -390,9 +411,9 @@ function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt2)
     β = norm(w)
     return w, α, β
 end
-function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidtIR)
+function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidtIR, pool = nothing)
     v = V[end]
-    w = apply(operator, v)
+    w = _apply_with_pool(operator, v, pool)
     α = inner(v, w)
     w = add!!(w, V[end - 1], -β)
     w = add!!(w, v, -α)
@@ -408,9 +429,9 @@ function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidtIR)
     end
     return w, α, β
 end
-function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidtIR)
+function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidtIR, pool = nothing)
     v = V[end]
-    w = apply(operator, v)
+    w = _apply_with_pool(operator, v, pool)
     w = add!!(w, V[end - 1], -β)
 
     w, α = orthogonalize!!(w, v, ModifiedGramSchmidt())
