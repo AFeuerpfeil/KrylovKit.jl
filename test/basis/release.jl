@@ -1261,6 +1261,7 @@ end
         _CV_TRACKING[] = false
         _cv_reset!()
         empty!(_RCV_REGISTRY)
+        empty!(_CSV_REGISTRY)
         KrylovKit.set_num_threads(prev_nt)
     end
 end
@@ -1717,6 +1718,65 @@ end
         _cv_reset!()
         empty!(_CSV_REGISTRY)
         empty!(_FCV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
+
+@testset "Aliased residual on initialize!/restart, LSMR krylovdim=1, abstract scalartype" begin
+    m = 20
+    A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+    x0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # A. LSMR krylovdim = 1: `apply_normal` returning its input must not release the live `u`
+        _cv_reset!()
+        b5 = _cv_new(ones(5))
+        D5 = Diagonal(1.0:5.0)
+        sol5, _ = lssolve((identity, v -> _cv_new(D5 * _cv_check(v))), b5, LSMR(; krylovdim = 1, maxiter = 2, verbosity = SILENT_LEVEL))
+        @test !b5.released && !sol5.released
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+
+        # C(a). `V[1] === state.r` with out-of-place `scale!!`, throwing operator in `initialize!`
+        empty!(_CSV_REGISTRY)
+        x0c = _csv_new([1.0, 2.0, 3.0])
+        v1 = _csv_new([1.0, 0.0, 0.0])
+        lfact = KrylovKit.LanczosFactorization(1, OrthonormalBasis([v1]), [1.0], [0.0], v1)
+        @test_throws ErrorException KrylovKit.initialize!(KrylovKit.LanczosIterator(v -> error("boom"), x0c), lfact)
+        KrylovKit._release_fact!(lfact)
+        v2 = _csv_new([1.0, 0.0, 0.0])
+        afact = KrylovKit.ArnoldiFactorization(1, OrthonormalBasis([v2]), [1.0, 0.0], v2)
+        @test_throws ErrorException KrylovKit.initialize!(KrylovKit.ArnoldiIterator(v -> error("boom"), x0c), afact)
+        KrylovKit._release_fact!(afact)
+        @test v1.release_count == 1 && v2.release_count == 1 && !x0c.released
+        @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+        empty!(_CSV_REGISTRY)
+
+        # C(b). GMRES restart with `V[k+1] === fact.r` (in-place OrthonormalBasis) throwing in `initialize!`
+        for boom_on in 3:5, mk_op in (
+                n -> ThrowingInplaceOp(A_nsr, n; decline = true),
+                n -> ThrowingInplaceOp(A_nsr, n),
+                n -> (c = Ref(0); v -> ((c[] += 1) == n && error("boom"); _cv_new(A_nsr * _cv_check(v)))),
+            )
+            _cv_reset!()
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            alg = GMRES(; krylovdim = 2, maxiter = 3, tol = 1.0e-12, verbosity = SILENT_LEVEL, basis = OrthonormalBasisSpec())
+            @test_throws ErrorException linsolve(mk_op(boom_on), b, x0, alg)
+            @test !b.released && !x0.released
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        end
+
+        # D. abstract scalar type must not take the `initialize` scale fast path
+        x0n = Number[1.0, 0.0]
+        @test !KrylovKit._initialize_scale_fastpath(x0n, Number[1.0im, 0.0], ComplexF64)
+        @test KrylovKit._unique_scalartype(Vector{Number}) === nothing
+        @test KrylovKit._unique_scalartype(Vector{Float64}) === Float64
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        empty!(_CSV_REGISTRY)
         KrylovKit.set_num_threads(prev_nt)
     end
 end

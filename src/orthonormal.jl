@@ -72,7 +72,7 @@ function setscaled!(b::OrthonormalBasis, i::Int, x, α::Number)
     old = b.basis[i]
     new = scale!!(old, x, α)
     b.basis[i] = new
-    old !== new && old !== x && release!(old)
+    old !== new && old !== x && !_vec_contains_ref(b.basis, old) && release!(old)
     return b
 end
 function setscaled!(b::Basis, i::Int, x, α::Number)

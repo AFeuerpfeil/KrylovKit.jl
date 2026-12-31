@@ -92,4 +92,6 @@ KrylovKit can eagerly release dead temporary vectors immediately after `push!` /
 and safely call `release_basis!` without risking use-after-release on returned vectors.
 """
 @inline copies_on_push(::Type{<:Basis}) = false
+# Whether `allocate_basis(spec, v, n)` may keep `v` (e.g. as `proto`); `false` lets
+# `initialize` release the dead seed after `push!` on copy-in bases.
 @inline _retains_proto(::Type{<:Basis}) = true

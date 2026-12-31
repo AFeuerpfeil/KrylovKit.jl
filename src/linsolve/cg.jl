@@ -71,9 +71,6 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
         @info "CG linsolve in iteration $numiter: normres = $(normres2string(normr))"
     end
 
-    # Check for early return
-    normr < tol && return (x, ConvergenceInfo(1, r, normr, numiter, numops))
-
     try
         while true
             p = add!!(p, r, 1, β)

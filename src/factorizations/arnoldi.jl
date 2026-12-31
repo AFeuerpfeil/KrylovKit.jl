@@ -162,13 +162,14 @@ end
 # Unique scalar type of `X`, or `nothing` when undefined (e.g. heterogeneous tuples such as
 # `Tuple{Vector{ComplexF64}, Vector{Float64}}`, where `scalartype` throws).
 function _unique_scalartype(::Type{X}) where {X}
-    return try
+    S = try
         scalartype(X)
     catch
         nothing
     end
+    return S isa Type && isconcretetype(S) ? S : nothing
 end
-_unique_scalartype(::Type{X}) where {X <: AbstractArray{<:Number}} = eltype(X)
+_unique_scalartype(::Type{X}) where {X <: AbstractArray{<:Number}} = isconcretetype(eltype(X)) ? eltype(X) : nothing
 function _unique_scalartype(::Type{X}) where {X <: Tuple}
     Ss = map(_unique_scalartype, fieldtypes(X))
     (isempty(Ss) || any(isnothing, Ss) || !allequal(Ss)) && return nothing
@@ -243,20 +244,23 @@ function initialize!(
     old_r = state.r
     r_aliased = _basis_contains_ref(V, old_r)
     _truncate!(V, 1, pool, pool_cap)
+    r_aliased && !_basis_contains_ref(V, old_r) && (state.r = V[1]) # never leave `state.r` dangling
     H = empty!(state.H)
 
     setscaled!(V, 1, x₀, 1 / norm(x₀))
+    r_aliased && !_basis_contains_ref(V, state.r) && (state.r = V[1])
+    v₁ = V[1]
     old_r_eligible = !r_aliased && old_r !== x₀ && !_basis_contains_ref(V, old_r)
     old_r_recycled = false
     if old_r_eligible && pool isa Vector && length(pool) < pool_cap &&
-            _supports_inplace_apply(iter.operator, V[1]) && old_r isa eltype(pool) &&
+            _supports_inplace_apply(iter.operator, v₁) && old_r isa eltype(pool) &&
             !_vec_contains_ref(pool, old_r)
         push!(pool, old_r)
         old_r_recycled = true
     end
     r, α, β = try
-        w = _apply_with_pool(iter.operator, V[1], pool)
-        r_, α_ = orthogonalize!!(w, V[1], iter.orth)
+        w = _apply_with_pool(iter.operator, v₁, pool)
+        r_, α_ = orthogonalize!!(w, v₁, iter.orth)
         r_, α_, norm(r_)
     catch
         if old_r_recycled

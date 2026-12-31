@@ -133,7 +133,6 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             D, Z = geneigh!(HA, HB)
             by, rev = eigsort(which)
             p = sortperm(D; by, rev)
-            xold = V[1]
 
             converged = 0
             for i in eachindex(vectors)

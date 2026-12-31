@@ -259,6 +259,7 @@ function initialize!(
     old_r = state.r
     r_aliased = _basis_contains_ref(U, old_r)
     truncate!(U, 1)
+    r_aliased && !_basis_contains_ref(U, old_r) && (state.r = U[1]) # never leave `state.r` dangling
     V = state.V
     truncate!(V, 0)
     αs = empty!(state.αs)
@@ -266,6 +267,7 @@ function initialize!(
 
     setscaled!(U, 1, iter.u₀, 1 / norm(iter.u₀))
     u = U[1]
+    r_aliased && !_basis_contains_ref(U, state.r) && (state.r = u)
     v = apply_adjoint(iter.operator, u)
     α = norm(v)
     v_scaled = scale!!(v, inv(α))

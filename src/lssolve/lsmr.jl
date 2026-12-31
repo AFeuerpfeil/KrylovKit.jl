@@ -118,7 +118,9 @@ function _lsmr_loop!(operator, u₀, V, Vv, K, u, v, v_proto, x, r, h, h̄, Ah, 
                     if length(V) < K
                         push!(V, v)
                     else
-                        _replace_slot!(V, mod1(numiter + 1, K), v)
+                        slot = mod1(numiter + 1, K)
+                        # `apply_normal` may return its input, so `u` can alias the evicted slot
+                        V[slot] === u ? (V[slot] = v) : _replace_slot!(V, slot, v)
                     end
                 end
             end

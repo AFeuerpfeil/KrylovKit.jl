@@ -259,7 +259,8 @@ function expand!(
     for i in eachindex(Rcopy.vec)
         rc = Rcopy.vec[i]
         if !_vec_contains_ref(R.vec, rc) && !_basis_contains_ref(V, rc) &&
-                !_vec_contains_ref(iter.x₀.vec, rc) && !_vec_contains_ref_range(Rcopy.vec, i - 1, rc)
+                !_vec_contains_ref(iter.x₀.vec, rc) && !_vec_contains_ref_range(Rcopy.vec, i - 1, rc) &&
+                !_vec_contains_ref_range(state.R.vec, bs, rc)
             release!(rc)
         end
     end
