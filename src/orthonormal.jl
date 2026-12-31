@@ -69,7 +69,10 @@ Store `α * x` into existing slot `i` of basis `b`, allowing copy-in / out-of-co
 avoid a wasted read-before-write. Default fallback writes back `scale!!(b[i], x, α)`.
 """
 function setscaled!(b::Basis, i::Int, x, α::Number)
-    b[i] = scale!!(b[i], x, α)
+    old = b[i]
+    new = scale!!(old, x, α)
+    b[i] = new
+    old !== new && old !== x && release!(old)
     return b
 end
 
@@ -312,7 +315,7 @@ function project!!(
     )
     # no specialized routine for IndexLinear x because reduction dimension is large dimension
     length(y) == length(r) || throw(DimensionMismatch())
-    if is_threadsafe_basis(b) && get_num_threads() > 1
+    if is_threadsafe_basis(b) && get_num_threads() > 1 && length(r) > 1
         @sync for J in splitrange(1:length(r), get_num_threads())
             Threads.@spawn for j in $J
                 @inbounds begin
@@ -384,9 +387,16 @@ function unproject_linear_multithreaded!(
         return β == 1 ? y : β == 0 ? zerovector!(y) : scale!(y, β)
     end
     let m = m, n = n, y = y, x = x, b = b, blocksize = prevpow(2, max(1, div(BLOCKSIZE, n)))
-        @sync for II in splitrange(1:blocksize:m, get_num_threads())
-            Threads.@spawn for I in $II
+        blocks = 1:blocksize:m
+        if length(blocks) <= 1
+            for I in blocks
                 unproject_linear_kernel!(y, b, x, I:min(I + blocksize - 1, m), α, β, r)
+            end
+        else
+            @sync for II in splitrange(blocks, get_num_threads())
+                Threads.@spawn for I in $II
+                    unproject_linear_kernel!(y, b, x, I:min(I + blocksize - 1, m), α, β, r)
+                end
             end
         end
     end
@@ -463,36 +473,49 @@ end
         return b
     end
     let m = m, n = n, y = y, x = x, b = b, blocksize = prevpow(2, max(1, div(BLOCKSIZE, n)))
-        @sync for II in splitrange(1:blocksize:m, get_num_threads())
-            Threads.@spawn for I in $II
-                @inbounds begin
-                    for (j, rj) in enumerate(r)
-                        xj = α * conj(x[j])
-                        Vj = b[rj]
-                        if β == 0
-                            @simd for i in I:min(I + blocksize - 1, m)
-                                Vj[i] = zero(Vj[i])
-                            end
-                        elseif β != 1
-                            @simd for i in I:min(I + blocksize - 1, m)
-                                Vj[i] *= β
-                            end
-                        end
-                        if I + blocksize - 1 <= m
-                            @simd for i in Base.OneTo(blocksize)
-                                Vj[I - 1 + i] += y[I - 1 + i] * xj
-                            end
-                        else
-                            @simd for i in I:m
-                                Vj[i] += y[i] * xj
-                            end
-                        end
-                    end
+        blocks = 1:blocksize:m
+        if length(blocks) <= 1
+            for I in blocks
+                rank1update_linear_kernel!(b, y, x, I, blocksize, m, α, β, r)
+            end
+        else
+            @sync for II in splitrange(blocks, get_num_threads())
+                Threads.@spawn for I in $II
+                    rank1update_linear_kernel!(b, y, x, I, blocksize, m, α, β, r)
                 end
             end
         end
     end
     return b
+end
+@fastmath function rank1update_linear_kernel!(
+        b::OrthonormalBasis{<:Array}, y::AbstractArray, x::AbstractVector,
+        I::Int, blocksize::Int, m::Int, α::Number, β::Number, r
+    )
+    return @inbounds begin
+        for (j, rj) in enumerate(r)
+            xj = α * conj(x[j])
+            Vj = b[rj]
+            if β == 0
+                @simd for i in I:min(I + blocksize - 1, m)
+                    Vj[i] = zero(Vj[i])
+                end
+            elseif β != 1
+                @simd for i in I:min(I + blocksize - 1, m)
+                    Vj[i] *= β
+                end
+            end
+            if I + blocksize - 1 <= m
+                @simd for i in Base.OneTo(blocksize)
+                    Vj[I - 1 + i] += y[I - 1 + i] * xj
+                end
+            else
+                @simd for i in I:m
+                    Vj[i] += y[i] * xj
+                end
+            end
+        end
+    end
 end
 
 """
@@ -538,7 +561,7 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
         [zerovector(b[1]) for j in 1:n]
     end
     let b2 = b2
-        if is_threadsafe_basis(b) && get_num_threads() > 1
+        if is_threadsafe_basis(b) && get_num_threads() > 1 && n > 1
             orig = use_pool ? copy(b2) : b2
             @sync for J in splitrange(1:n, get_num_threads())
                 Threads.@spawn for j in $J
@@ -596,20 +619,15 @@ function _basistransform_linear_multithreaded!(
         [similar(b[1]) for j in 1:n]
     end
     let b2 = b2, K = K, m = m, n = n
-        @sync for II in splitrange(1:blocksize:K, get_num_threads())
-            Threads.@spawn for I in $II
-                @inbounds for j in 1:n
-                    b2j = b2[j]
-                    @simd for i in I:min(I + blocksize - 1, K)
-                        b2j[i] = zero(b2j[i])
-                    end
-                    for k in 1:m
-                        bk = b[k]
-                        Ukj = U[k, j]
-                        @simd for i in I:min(I + blocksize - 1, K)
-                            b2j[i] += bk[i] * Ukj
-                        end
-                    end
+        blocks = 1:blocksize:K
+        if length(blocks) <= 1
+            for I in blocks
+                _basistransform_linear_kernel!(b2, b, U, I, blocksize, K, m, n)
+            end
+        else
+            @sync for II in splitrange(blocks, get_num_threads())
+                Threads.@spawn for I in $II
+                    _basistransform_linear_kernel!(b2, b, U, I, blocksize, K, m, n)
                 end
             end
         end
@@ -624,6 +642,24 @@ function _basistransform_linear_multithreaded!(
         end
     end
     return b
+end
+function _basistransform_linear_kernel!(
+        b2, b::OrthonormalBasis{<:Array}, U::AbstractMatrix,
+        I::Int, blocksize::Int, K::Int, m::Int, n::Int
+    )
+    return @inbounds for j in 1:n
+        b2j = b2[j]
+        @simd for i in I:min(I + blocksize - 1, K)
+            b2j[i] = zero(b2j[i])
+        end
+        for k in 1:m
+            bk = b[k]
+            Ukj = U[k, j]
+            @simd for i in I:min(I + blocksize - 1, K)
+                b2j[i] += bk[i] * Ukj
+            end
+        end
+    end
 end
 
 # function basistransform2!(b::OrthonormalBasis, U::AbstractMatrix) # U should be unitary or isometric

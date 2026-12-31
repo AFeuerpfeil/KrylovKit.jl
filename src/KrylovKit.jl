@@ -81,7 +81,7 @@ function splitrange(r::OrdinalRange, n::Integer)
     l = length(r)
     innerlength = div(l, n)
     outerlength1 = l - n * innerlength
-    outerlength = n
+    outerlength = min(n, l)
     return SplitRange(start, stp, stop, innerlength, outerlength1, outerlength)
 end
 function Base.iterate(r::SplitRange, i = 1)

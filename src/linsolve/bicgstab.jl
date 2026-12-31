@@ -11,7 +11,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
     _release_if_unaliased!(r, (r_new, b, x₀))
     _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
-    x = scale!!(zerovector(r), x₀, 1)
+    x = scale(x₀, one(scalartype(r)))
     normr = norm(r)
     S = typeof(normr)
 
@@ -35,7 +35,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
 
     # First iteration
     numiter += 1
-    r_shadow = scale!!(zerovector(r), r, 1)     # shadow residual
+    r_shadow = scale(r, VectorInterface.One())     # shadow residual
     ρ = inner(r_shadow, r)
 
     # Method fails if ρ is zero.
@@ -58,17 +58,17 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
     ret_r = r
     try
         ## BiCG part of the algorithm.
-        p = scale!!(zerovector(r), r, 1)
+        p = scale(r, VectorInterface.One())
         v = apply(operator, p, α₀, α₁)
         numops += 1
 
         σ = inner(r_shadow, v)
         α = ρ / σ
 
-        s = scale!!(zerovector(r), r, 1)
+        s = scale(r, VectorInterface.One())
         s = add!!(s, v, -α) # half step residual
 
-        xhalf = scale!!(zerovector(x), x, 1)
+        xhalf = scale(x, VectorInterface.One())
         xhalf = add!!(xhalf, p, +α) # half step iteration
 
         normr = norm(s)
@@ -76,7 +76,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
         # Check for early return at half step.
         if normr < tol
             # Replace approximate residual with the actual residual.
-            s_tmp = scale!!(zerovector(b), b, 1)
+            s_tmp = scale(b, one(T))
             Axh = apply(operator, xhalf, α₀, α₁)
             s_tmp = add!!(s_tmp, Axh, -1)
             _release_if_unaliased!(Axh, (s_tmp, xhalf, b, x₀))
@@ -144,9 +144,13 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             p = add!!(p, v, -ω)
             p = add!!(p, r, 1, β)
 
-            v_new = apply(operator, p, α₀, α₁)
-            _release_if_unaliased!(v, (v_new, x, r, b, x₀, p, s, xhalf, r_shadow, t))
-            v = v_new
+            if v !== nothing && !_contains_id(v, (x, r, b, x₀, p, s, xhalf, r_shadow, t))
+                v_new = _apply_shift_reuse(v, operator, p, α₀, α₁)
+                v_new !== v && release!(v)
+                v = v_new
+            else
+                v = apply(operator, p, α₀, α₁)
+            end
             numops += 1
 
             σ = inner(r_shadow, v)
@@ -163,7 +167,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             # Check for return at half step.
             if normr < tol
                 # Compute non-approximate residual.
-                s_tmp = scale!!(zerovector(b), b, 1)
+                s_tmp = scale(b, one(T))
                 Axh = apply(operator, xhalf, α₀, α₁)
                 s_tmp = add!!(s_tmp, Axh, -1)
                 _release_if_unaliased!(Axh, (s_tmp, xhalf, b, x₀))
@@ -188,9 +192,13 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             end
 
             ## GMRES part of the algorithm.
-            t_new = apply(operator, s, α₀, α₁)
-            _release_if_unaliased!(t, (t_new, x, r, b, x₀, p, s, xhalf, r_shadow, v))
-            t = t_new
+            if t !== nothing && !_contains_id(t, (x, r, b, x₀, p, s, xhalf, r_shadow, v))
+                t_new = _apply_shift_reuse(t, operator, s, α₀, α₁)
+                t_new !== t && release!(t)
+                t = t_new
+            else
+                t = apply(operator, s, α₀, α₁)
+            end
             numops += 1
 
             ω = inner(t, s) / inner(t, t)
