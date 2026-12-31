@@ -86,8 +86,12 @@ function _lsmr_loop!(operator, u₀, V, Vv, K, u, v, v_proto, x, r, h, h̄, Ah, 
             # βₖ₊₁ uₖ₊₁ = A vₖ - αₖ uₖ₊₁
             u_old = u
             u = add!!(Av, u, -α)
-            _release_if_unaliased!(u_old, (u, u₀, x, r, h, h̄, Ah, Ah̄))
-            _release_if_unaliased!(Av, (u, u₀, x, r, h, h̄, Ah, Ah̄))
+            if u_old !== v && u_old !== v_proto && !_basis_contains_ref(V, u_old)
+                _release_if_unaliased!(u_old, (u, u₀, x, r, h, h̄, Ah, Ah̄))
+            end
+            if Av !== u_old && Av !== v && Av !== v_proto && !_basis_contains_ref(V, Av)
+                _release_if_unaliased!(Av, (u, u₀, x, r, h, h̄, Ah, Ah̄))
+            end
             β = norm(u)
             if β > tol
                 u = scale!!(u, 1 / β)
@@ -96,7 +100,9 @@ function _lsmr_loop!(operator, u₀, V, Vv, K, u, v, v_proto, x, r, h, h̄, Ah, 
                 Atu = apply_adjoint(operator, u)
                 v = add!!(Atu, v_old, -β)
                 numops += 1
-                _release_if_unaliased!(Atu, (v, u₀, u, x, r, h, h̄, Ah, Ah̄))
+                if Atu !== v_old && Atu !== v_proto && !_basis_contains_ref(V, Atu)
+                    _release_if_unaliased!(Atu, (v, u₀, u, x, r, h, h̄, Ah, Ah̄))
+                end
                 if v_old !== v && v_old !== v_proto && !_basis_contains_ref(V, v_old)
                     _release_if_unaliased!(v_old, (u₀, u, x, r, h, h̄, Ah, Ah̄))
                 end
