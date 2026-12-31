@@ -104,11 +104,43 @@ function linsolve(
         A::AbstractMatrix, b::AbstractVector, a₀::Number = 0, a₁::Number = 1;
         kwargs...
     )
-    return linsolve(A, b, (zero(a₀) * zero(a₁)) * b, a₀, a₁; kwargs...)
+    x₀ = (zero(a₀) * zero(a₁)) * b
+    return _linsolve_release_x0(A, b, x₀, a₀, a₁; kwargs...)
 end
 
 function linsolve(f, b, a₀::Number = 0, a₁::Number = 1; kwargs...)
-    return linsolve(f, b, scale(b, zero(a₀) * zero(a₁)), a₀, a₁; kwargs...)
+    x₀ = scale(b, zero(a₀) * zero(a₁))
+    return _linsolve_release_x0(f, b, x₀, a₀, a₁; kwargs...)
+end
+
+function _linsolve_release_x0(f, b, x₀, a₀::Number, a₁::Number; kwargs...)
+    res = try
+        linsolve(f, b, x₀, a₀, a₁; kwargs...)
+    catch
+        _release_if_unaliased!(x₀, (b,))
+        rethrow()
+    end
+    _release_if_unaliased!(x₀, (res[1], res[2].residual, b))
+    return res
+end
+
+# Apply `(α₀ + α₁ * operator) * x`, reusing `slot` in place when unaliased and supported.
+# Caller must ensure `slot` is solver-owned and disjoint from `x` and all live vectors.
+# If `slot` is not returned (declined or freshly allocated), the caller is responsible for
+# releasing `slot`.
+@inline function _apply_shift_reuse(slot, operator, x, α₀, α₁)
+    if slot !== nothing && _supports_inplace_apply(operator, x)
+        w = _apply_inplace!(slot, operator, x)
+        if w !== nothing
+            if α₀ != zero(α₀) || α₁ != one(α₁)
+                w_new = add!!(w, x, α₀, α₁)
+                w_new !== w && w !== slot && release!(w)
+                w = w_new
+            end
+            return w
+        end
+    end
+    return apply(operator, x, α₀, α₁)
 end
 
 function linsolve(f, b, x₀, a₀::Number = 0, a₁::Number = 1; kwargs...)

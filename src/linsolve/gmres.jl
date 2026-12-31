@@ -14,7 +14,7 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     _release_if_unaliased!(r, (r_new, b, x₀))
     _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
-    x = scale!!(zerovector(r), x₀, 1)
+    x = scale(x₀, one(scalartype(r)))
     β = norm(r)
     S = typeof(β)
 
@@ -192,7 +192,7 @@ function _gmres_loop!(
                 # Recompute residual without reevaluating operator
                 w = residual(fact)
                 pushscaled!!(V, w, 1 / normres(fact))
-                if is_gpu_like && V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
+                if V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
                     _rmul_givens_chain!(V, gs, k, pool, pool_cap)
                 else
                     for i in 1:k

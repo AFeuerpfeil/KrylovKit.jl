@@ -11,7 +11,7 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
     _release_if_unaliased!(r, (r_new, b, x₀))
     _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
-    x = scale!!(zerovector(r), x₀, 1)
+    x = scale(x₀, one(scalartype(r)))
     normr = norm(r)
     S = typeof(normr)
 
@@ -35,7 +35,8 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
 
     # First iteration
     ρ = normr^2
-    p = scale!!(zerovector(r), r, 1)
+    p = scale(r, VectorInterface.One())
+    inplace_op = _supports_inplace_apply(operator, p)
     q = apply(operator, p, α₀, α₁)
     α = ρ / inner(p, q)
     x = add!!(x, p, +α)
@@ -46,8 +47,10 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
     β = ρ / ρold
     numops += 1
     numiter += 1
-    _release_if_unaliased!(q, (p, r, x, b, x₀))
-    q = nothing
+    if !inplace_op || _contains_id(q, (p, r, x, b, x₀))
+        _release_if_unaliased!(q, (p, r, x, b, x₀))
+        q = nothing
+    end
 
     if normr < tol
         if alg.verbosity >= STARTSTOP_LEVEL
@@ -56,6 +59,7 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
             * number of operations = $numops"""
         end
         _release_if_unaliased!(p, (r, x, b, x₀))
+        q !== nothing && _release_if_unaliased!(q, (r, x, b, x₀, p))
         return (x, ConvergenceInfo(1, r, normr, numiter, numops))
     end
     if alg.verbosity >= EACHITERATION_LEVEL
@@ -68,18 +72,34 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
     try
         while true
             p = add!!(p, r, 1, β)
-            q = apply(operator, p, α₀, α₁)
+            if inplace_op && q !== nothing && !_contains_id(q, (p, r, x, b, x₀))
+                q_new = _apply_shift_reuse(q, operator, p, α₀, α₁)
+                q_new !== q && release!(q)
+                q = q_new
+            else
+                q !== nothing && _release_if_unaliased!(q, (p, r, x, b, x₀))
+                q = apply(operator, p, α₀, α₁)
+            end
             α = ρ / inner(p, q)
             x = add!!(x, p, α)
             r = add!!(r, q, -α)
-            _release_if_unaliased!(q, (p, r, x, b, x₀))
-            q = nothing
+            if !inplace_op || _contains_id(q, (p, r, x, b, x₀))
+                _release_if_unaliased!(q, (p, r, x, b, x₀))
+                q = nothing
+            end
             normr = norm(r)
             if normr < tol # recompute to account for buildup of floating point errors
                 r = scale!!(r, b, 1)
-                Ax = apply(operator, x, α₀, α₁)
-                r = add!!(r, Ax, -1)
-                _release_if_unaliased!(Ax, (r, x, b, x₀, p))
+                if inplace_op && q !== nothing && !_contains_id(q, (p, r, x, b, x₀))
+                    q_new = _apply_shift_reuse(q, operator, x, α₀, α₁)
+                    q_new !== q && release!(q)
+                    q = q_new
+                    r = add!!(r, q, -1)
+                else
+                    Ax = apply(operator, x, α₀, α₁)
+                    r = add!!(r, Ax, -1)
+                    _release_if_unaliased!(Ax, (r, x, b, x₀, p))
+                end
                 normr = norm(r)
                 ρ = normr^2
                 β = zero(β) # restart CG
@@ -112,7 +132,7 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
         end
     finally
         _release_if_unaliased!(p, (x, r, b, x₀))
-        q !== nothing && _release_if_unaliased!(q, (x, r, b, x₀))
+        q !== nothing && _release_if_unaliased!(q, (x, r, b, x₀, p))
     end
     error("unreachable")
 end

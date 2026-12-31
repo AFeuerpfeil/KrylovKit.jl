@@ -1102,6 +1102,93 @@ end
         @test !b.released && !x0.released
         @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
         @test count(v -> v.released, values(_CV_REGISTRY)) > 0
+
+        # 8. CG & BiCGStab in-place apply reuse (KK-F8): fewer allocations, bit-identical, decline/fresh/shift
+        A_spd = A_nsr + A_nsr' + 20.0 * I
+        _cv_reset!()
+        op_cg = InplaceCountingOp(A_spd; poison_check = true)
+        b_cg = _cv_new(copy(x0_raw))
+        x0_cg = _cv_new(zeros(m))
+        sol_cg, info_cg = linsolve(op_cg, b_cg, x0_cg, CG(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 2.5, 1.5)
+        n_cg_ip = _CV_NEXT_ID[]
+        @test info_cg.converged == 1 && op_cg.inplace_calls[] >= 5
+        @test _assert_safety((b_cg, x0_cg), (sol_cg, info_cg.residual)) > 0
+
+        _cv_reset!()
+        f_spd = v -> _cv_new(A_spd * _cv_check(v))
+        sol_cg_ref, info_cg_ref = linsolve(f_spd, _cv_new(copy(x0_raw)), _cv_new(zeros(m)), CG(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 2.5, 1.5)
+        @test n_cg_ip < _CV_NEXT_ID[]
+        @test reinterpret.(UInt64, sol_cg.data) == reinterpret.(UInt64, sol_cg_ref.data)
+
+        for (dec, fresh) in ((true, false), (false, true))
+            _cv_reset!()
+            op_fb = InplaceCountingOp(A_spd; decline = dec, return_fresh = fresh)
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            sol_fb, info_fb = linsolve(op_fb, b, x0, CG(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 2.5, 1.5)
+            @test info_fb.converged == 1
+            @test _assert_safety((b, x0), (sol_fb, info_fb.residual)) > 0
+            @test reinterpret.(UInt64, sol_fb.data) == reinterpret.(UInt64, sol_cg_ref.data)
+        end
+
+        _cv_reset!()
+        op_bc = InplaceCountingOp(A_nsr; poison_check = true)
+        b_bc = _cv_new(copy(x0_raw))
+        x0_bc = _cv_new(zeros(m))
+        sol_bc, info_bc = linsolve(op_bc, b_bc, x0_bc, BiCGStab(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 1.5, 2.0)
+        n_bc_ip = _CV_NEXT_ID[]
+        @test info_bc.converged == 1 && op_bc.inplace_calls[] >= 6
+        @test _assert_safety((b_bc, x0_bc), (sol_bc, info_bc.residual)) > 0
+
+        _cv_reset!()
+        sol_bc_ref, info_bc_ref = linsolve(f_oop, _cv_new(copy(x0_raw)), _cv_new(zeros(m)), BiCGStab(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 1.5, 2.0)
+        @test n_bc_ip < _CV_NEXT_ID[]
+        @test reinterpret.(UInt64, sol_bc.data) == reinterpret.(UInt64, sol_bc_ref.data)
+
+        for (dec, fresh) in ((true, false), (false, true))
+            _cv_reset!()
+            op_fb = InplaceCountingOp(A_nsr; decline = dec, return_fresh = fresh)
+            b = _cv_new(copy(x0_raw))
+            x0 = _cv_new(zeros(m))
+            sol_fb, info_fb = linsolve(op_fb, b, x0, BiCGStab(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 1.5, 2.0)
+            @test info_fb.converged == 1
+            @test _assert_safety((b, x0), (sol_fb, info_fb.residual)) > 0
+            @test reinterpret.(UInt64, sol_fb.data) == reinterpret.(UInt64, sol_bc_ref.data)
+        end
+
+        # 9. Default-x0 linsolve wrapper releases internal x0 (KK-F11)
+        _cv_reset!()
+        b_def = _cv_new(copy(x0_raw))
+        sol_def, info_def = linsolve(f_oop, b_def; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL)
+        @test info_def.converged == 1
+        x0_def = _CV_REGISTRY[2] # allocated by scale(b, 0) in wrapper
+        @test x0_def.released && x0_def.release_count == 1
+        @test _assert_safety((b_def,), (sol_def, info_def.residual)) > 0
+
+        _cv_reset!()
+        b_def_err = _cv_new(copy(x0_raw))
+        @test_throws ErrorException linsolve(v -> error("boom"), b_def_err; verbosity = SILENT_LEVEL)
+        @test !b_def_err.released && _CV_REGISTRY[2].released && _CV_REGISTRY[2].release_count == 1
+
+        # 10. setscaled! releases overwritten slot when scale!! allocates (KK-F12)
+        _cv_reset!()
+        v_old = _csv_new(ones(4))
+        v_src = _csv_new(fill(2.0, 4))
+        ob = OrthonormalBasis([v_old])
+        KrylovKit.setscaled!(ob, 1, v_src, 3.0)
+        @test v_old.released && v_old.release_count == 1
+        @test !v_src.released && !ob[1].released
+        @test ob[1].data == fill(6.0, 4)
+
+        # 11. splitrange caps outerlength at length(r) (RT-01)
+        for (r, nt, expected) in ((1:10, 64, 10), (1:0, 64, 0), (1:1, 16, 1), (1:100, 16, 16), (1:3:10, 64, 4))
+            sr = KrylovKit.splitrange(r, nt)
+            @test length(sr) == expected
+            chunks = collect(sr)
+            @test length(chunks) == expected
+            @test all(!isempty, chunks)
+            @test reduce(vcat, chunks; init = Int[]) == collect(r)
+        end
     finally
         _CV_TRACKING[] = false
         _cv_reset!()
