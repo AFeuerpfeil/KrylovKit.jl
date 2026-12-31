@@ -212,6 +212,7 @@ KrylovKit.allocate_basis(::CopyInBasisSpec, ::T, ::Int) where {T} = CopyInBasis{
 KrylovKit.copies_on_push(::Type{<:CopyInBasis}) = true
 KrylovKit._retains_proto(::Type{<:CopyInBasis}) = false
 _cib_dup(v::CountingVec) = _cv_new(copy(_cv_check(v)))
+_cib_dup(v::CountingOutOfPlaceVec) = _csv_new(copy(_csv_check(v)))
 _cib_dup(v::InnerProductVec) = InnerProductVec(_cib_dup(v.vec), v.dotf)
 Base.length(b::CopyInBasis) = length(b.slots)
 Base.getindex(b::CopyInBasis, i::Integer) = _cib_dup(b.slots[i])
@@ -1453,12 +1454,14 @@ struct ThrowingInplaceOp{M}
     A::M
     calls::Base.RefValue{Int}
     boom_on::Int
+    decline::Bool
 end
-ThrowingInplaceOp(A, boom_on::Int) = ThrowingInplaceOp(A, Ref(0), boom_on)
+ThrowingInplaceOp(A, boom_on::Int; decline::Bool = false) = ThrowingInplaceOp(A, Ref(0), boom_on, decline)
 (op::ThrowingInplaceOp)(v::CountingVec) = ((op.calls[] += 1) == op.boom_on && error("boom"); _cv_new(op.A * _cv_check(v)))
 KrylovKit._supports_inplace_apply(::ThrowingInplaceOp, ::CountingVec) = true
 function KrylovKit._apply_inplace!(y::CountingVec, op::ThrowingInplaceOp, x::CountingVec)
     y === x && error("Aliasing hazard")
+    op.decline && return nothing
     (op.calls[] += 1) == op.boom_on && error("boom")
     mul!(_cv_check(y), op.A, _cv_check(x))
     return y
@@ -1474,21 +1477,85 @@ end
     KrylovKit.disable_threads()
     _CV_TRACKING[] = true
     try
-        # 1a. Lanczos CopyInBasisSpec + full pool (pool_cap == 1) throwing on expand! after restart
+        # 0. setscaled! does not double-free on ExactCopyInBasis when scale!! allocates (CountingOutOfPlaceVec)
         _cv_reset!()
-        x0 = _cv_new(copy(x0_raw))
-        op_boom1 = ThrowingInplaceOp(A_sym, 5) # initialize (1), 3 expand! (2..4), initialize! (5? wait: krylovdim=4 => 3 expand! -> 4, shrink! -> initialize! at 5 or expand! at 6)
-        @test_throws ErrorException eigsolve(op_boom1, x0, 2, :SR, Lanczos(; krylovdim = 4, maxiter = 3, basis = CopyInBasisSpec(), verbosity = SILENT_LEVEL))
-        @test !x0.released && x0.release_count == 0
-        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        empty!(_CSV_REGISTRY)
+        v_old_eb = _csv_new(ones(4))
+        v_src_eb = _csv_new(fill(2.0, 4))
+        eb = allocate_basis(ExactCopyInBasisSpec(), v_old_eb, 2)
+        push!(eb, v_old_eb)
+        slot1 = eb[1]
+        KrylovKit.setscaled!(eb, 1, v_src_eb, 3.0)
+        @test slot1.released && slot1.release_count == 1
+        @test !v_src_eb.released && !eb[1].released
+        @test eb[1].data == fill(6.0, 4)
+        release_basis!(eb)
+        release!(v_old_eb)
+        release!(v_src_eb)
+        @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+        empty!(_CSV_REGISTRY)
 
-        # Throw specifically on first expand! after restart 1 (krylovdim=4 => calls 1..4 in iter 1, call 5 in first expand! after shrink!)
-        _cv_reset!()
-        x0 = _cv_new(copy(x0_raw))
-        op_boom2 = ThrowingInplaceOp(A_sym, 5)
-        @test_throws ErrorException eigsolve(op_boom2, x0, 2, :SR, Lanczos(; krylovdim = 4, maxiter = 3, basis = OrthonormalBasisSpec(), verbosity = SILENT_LEVEL))
-        @test !x0.released && x0.release_count == 0
-        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        # 1a. Lanczos CopyInBasisSpec + OrthonormalBasisSpec throwing on expand! (boom_on=2 & boom_on=5, plus decline)
+        for (bspec, boom_on, dec) in (
+                (CopyInBasisSpec(), 5, false),
+                (OrthonormalBasisSpec(), 5, false),
+                (CopyInBasisSpec(), 2, false),
+                (CopyInBasisSpec(), 2, true),
+                (OrthonormalBasisSpec(), 2, true),
+            )
+            _cv_reset!()
+            x0 = _cv_new(copy(x0_raw))
+            op_boom = ThrowingInplaceOp(A_sym, boom_on; decline = dec)
+            @test_throws ErrorException eigsolve(op_boom, x0, 2, :SR, Lanczos(; krylovdim = 4, maxiter = 3, basis = bspec, verbosity = SILENT_LEVEL))
+            @test !x0.released && x0.release_count == 0
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        end
+
+        # Direct initialize! exception test with an active pool (Lanczos & Arnoldi, in-place throw and decline+throw)
+        for (IterType, AlgOp) in ((LanczosIterator, A_sym), (ArnoldiIterator, A_nsr))
+            for dec in (false, true)
+                _cv_reset!()
+                x0 = _cv_new(copy(x0_raw))
+                it_ok = IterType(InplaceCountingOp(AlgOp), x0; basis = CopyInBasisSpec(), maxdim = 4)
+                fact = initialize(it_ok; verbosity = SILENT_LEVEL)
+                pool = KrylovKit.eltype(basis(fact))[]
+                it_boom = IterType(ThrowingInplaceOp(AlgOp, 1; decline = dec), x0; basis = CopyInBasisSpec(), maxdim = 4)
+                @test_throws ErrorException initialize!(it_boom, fact; verbosity = SILENT_LEVEL, pool = pool, pool_cap = 2)
+                KrylovKit._pool_drain!(pool)
+                KrylovKit._release_fact!(fact, (x0,))
+                @test !x0.released && x0.release_count == 0
+                @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+            end
+        end
+
+        # CopyInBasisSpec Lanczos with InplaceCountingOp (normal, decline, return_fresh)
+        for (dec, fresh) in ((false, false), (true, false), (false, true))
+            _cv_reset!()
+            x0 = _cv_new(copy(x0_raw))
+            op_cib_l = InplaceCountingOp(A_sym; decline = dec, return_fresh = fresh, poison_check = true)
+            vals_cib, vecs_cib, info_cib = eigsolve(op_cib_l, x0, 2, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-10, basis = CopyInBasisSpec(), verbosity = SILENT_LEVEL))
+            @test info_cib.converged >= 2
+            @test _assert_safety((x0,), (vecs_cib, info_cib.residual)) > 0
+        end
+
+        # Arnoldi eigsolve & GMRES exception with pool active (CopyInBasisSpec + OrthonormalBasisSpec)
+        for (bspec, boom_on, dec) in ((CopyInBasisSpec(), 2, true), (CopyInBasisSpec(), 5, false), (OrthonormalBasisSpec(), 5, true))
+            _cv_reset!()
+            x0 = _cv_new(copy(x0_raw))
+            op_aboom = ThrowingInplaceOp(A_nsr, boom_on; decline = dec)
+            @test_throws ErrorException eigsolve(op_aboom, x0, 2, :LR, Arnoldi(; krylovdim = 4, maxiter = 3, basis = bspec, verbosity = SILENT_LEVEL))
+            @test !x0.released && x0.release_count == 0
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        end
+        for (bspec, boom_on, dec) in ((CopyInBasisSpec(), 3, false), (CopyInBasisSpec(), 3, true))
+            _cv_reset!()
+            b_gboom = _cv_new(copy(x0_raw))
+            x0_gboom = _cv_new(zeros(m))
+            op_gboom = ThrowingInplaceOp(A_nsr, boom_on; decline = dec)
+            @test_throws ErrorException linsolve(op_gboom, b_gboom, x0_gboom, GMRES(; krylovdim = 4, maxiter = 3, basis = bspec, verbosity = SILENT_LEVEL))
+            @test !b_gboom.released && !x0_gboom.released
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        end
 
         # 1b. Lanczos OrthonormalBasis with CountingOutOfPlaceVec throwing during expand!
         _cv_reset!()
@@ -1563,7 +1630,7 @@ end
             @test all(w -> w.release_count <= 1, values(_CV_REGISTRY))
         end
 
-        # 6. LSMR with identity operator and CountingOutOfPlaceVec (guarding Av/Atu/u_old)
+        # 6. LSMR with identity operator and CountingOutOfPlaceVec + in-place CountingVec (guarding Av/Atu/u_old/u)
         _cv_reset!()
         empty!(_CSV_REGISTRY)
         b_id = _csv_new(ones(4))
@@ -1573,6 +1640,34 @@ end
         @test !sol_id.released && !info_id.residual.released
         @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
         empty!(_CSV_REGISTRY)
+
+        _cv_reset!()
+        b_id_cv = _cv_new(ones(4))
+        sol_id_cv, info_id_cv = lssolve((identity, identity), b_id_cv, LSMR(; verbosity = SILENT_LEVEL))
+        @test info_id_cv.converged == 1
+        @test _assert_safety((b_id_cv,), (sol_id_cv, info_id_cv.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (b_id_cv,), (sol_id_cv, info_id_cv.residual)) == 0
+
+        _cv_reset!()
+        b_alias_cv = _cv_new(ones(5))
+        op_alias = (identity, v -> _cv_new(Diagonal(1.0:5.0) * _cv_check(v)))
+        sol_al_cv, info_al_cv = lssolve(op_alias, b_alias_cv, LSMR(; maxiter = 2, verbosity = SILENT_LEVEL))
+        @test info_al_cv.numiter == 2
+        @test _assert_safety((b_alias_cv,), (sol_al_cv, info_al_cv.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (b_alias_cv,), (sol_al_cv, info_al_cv.residual)) == 0
+
+        # 7. expintegrator guards Au₀ aliasing u[2]
+        _cv_reset!()
+        u0_ei = _cv_new(ones(4))
+        u1_ei = _cv_new(fill(2.0, 4))
+        u1_snap = copy(u1_ei.data)
+        ei_calls = Ref(0)
+        f_ei_alias = v -> ((ei_calls[] += 1) == 1 ? u1_ei : _cv_new(0.1 .* _cv_check(v)))
+        sol_ei_al, info_ei_al = expintegrator(f_ei_alias, 0.5, (u0_ei, u1_ei), Arnoldi(; krylovdim = 4, maxiter = 5, tol = 1.0e-8, verbosity = SILENT_LEVEL))
+        @test info_ei_al.converged == 1
+        @test u1_ei.data == u1_snap
+        @test _assert_safety((u0_ei, u1_ei), (sol_ei_al,)) > 0
+        @test _count_leaked(_CV_REGISTRY, (u0_ei, u1_ei), (sol_ei_al,)) == 0
 
         # Advisory (a): Restarted GMRES bitwise parity (ReleasingCountingVec _rmul_givens_chain! vs CountingVec _rmul!)
         _cv_reset!()
