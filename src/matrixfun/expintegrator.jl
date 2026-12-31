@@ -172,7 +172,7 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     w = Vector{typeof(w₀)}(undef, p + 1)
     w[1] = w₀
     # reuse the result of apply computed earlier:
-    if typeof(Au₀) === typeof(w₀) && Au₀ !== u₀ && Au₀ !== w₀
+    if typeof(Au₀) === typeof(w₀) && !_contains_id(Au₀, u) && Au₀ !== w₀
         w[2] = Au₀
     else
         w[2] = scale!!(zerovector(w₀), Au₀, one(T))
@@ -349,7 +349,7 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
                     lfac *= l + 1
                 end
                 w[j + 1] = w_new
-                if w_old !== w_new && w_old !== w₀ && !_contains_id(w_old, u)
+                if w_old !== w_new && w_old !== w₀ && w_old !== wj && !_contains_id(w_old, u)
                     release!(w_old)
                 end
             end

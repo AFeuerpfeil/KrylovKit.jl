@@ -331,7 +331,6 @@ function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::In
                 _pool_release!(pool, t_in, pool_cap)
             end
         else
-            tmp !== nothing && _pool_release!(pool, tmp, pool_cap)
             q1′ = add(q1, q2, -conj(G.s), G.c)
         end
         q2′ = add!!(q2, q1, G.s, G.c)

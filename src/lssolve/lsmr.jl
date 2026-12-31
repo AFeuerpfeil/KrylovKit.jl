@@ -186,7 +186,7 @@ function _lsmr_loop!(operator, u₀, V, Vv, K, u, v, v_proto, x, r, h, h̄, Ah, 
             end
         end
     finally
-        _release_if_unaliased!(u, (ret_x, ret_r, u₀, v_proto))
+        (u === v_proto || _basis_contains_ref(V, u)) || _release_if_unaliased!(u, (ret_x, ret_r, u₀))
         (v === v_proto || _basis_contains_ref(V, v)) || _release_if_unaliased!(v, (ret_x, ret_r, u₀, u))
         _release_if_unaliased!(h, (ret_x, ret_r, u₀, u, v, v_proto))
         _release_if_unaliased!(h̄, (ret_x, ret_r, u₀, u, v, v_proto, h))
