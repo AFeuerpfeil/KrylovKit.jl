@@ -128,9 +128,8 @@ function _exp_augmented(H::AbstractMatrix{T}, K::Int, p::Int) where {T <: Linear
 end
 
 function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
-    length(u) == 1 && return expintegrator(A, t, (u[1], zerovector(u[1])), alg)
-
-    p = length(u) - 1
+    @assert !isempty(u)
+    p = max(1, length(u) - 1)
 
     # process initial vector and determine result type
     u₀ = first(u)
@@ -173,15 +172,19 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     w = Vector{typeof(w₀)}(undef, p + 1)
     w[1] = w₀
     # reuse the result of apply computed earlier:
-    w[2] = scale!!(zerovector(w₀), Au₀, one(T))
-    _release_if_unaliased!(Au₀, (w[2], w₀, u...))
+    if typeof(Au₀) === typeof(w₀) && Au₀ !== u₀ && Au₀ !== w₀
+        w[2] = Au₀
+    else
+        w[2] = scale!!(zerovector(w₀), Au₀, one(T))
+        _release_if_unaliased!(Au₀, (w[2], w₀, u...))
+    end
     for j in 1:p
         if j > 1
             w[j + 1] = apply(A, w[j])
             numops += 1
         end
         lfac = 1
-        for l in 0:(p - j)
+        for l in 0:(length(u) - 1 - j)
             w[j + 1] = add!!(w[j + 1], u[j + l + 1], (sgn * τ₀)^l / lfac)
             lfac *= l + 1
         end
@@ -191,6 +194,7 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
         if alg.verbosity >= STARTSTOP_LEVEL
             @info "expintegrate finished after 0 iterations, converged to fixed point up to error = $(normres2string(β))"
         end
+        _release_if_unaliased!(w[2], (w₀, u...))
         return w₀, ConvergenceInfo(1, nothing, β, 0, numops)
     end
 
@@ -330,10 +334,17 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
         else
             for j in 1:p
                 w_old = w[j + 1]
-                w_new = apply(A, w[j])
+                wj = w[j]
+                w_new = if _supports_inplace_apply(A, wj) &&
+                        w_old !== w₀ && w_old !== wj && !_contains_id(w_old, u)
+                    res = _apply_inplace!(w_old, A, wj)
+                    res === nothing ? apply(A, wj) : res
+                else
+                    apply(A, wj)
+                end
                 numops += 1
                 lfac = 1
-                for l in 0:(p - j)
+                for l in 0:(length(u) - 1 - j)
                     w_new = add!!(w_new, u[j + l + 1], (sgn * τ₀)^l / lfac)
                     lfac *= l + 1
                 end
