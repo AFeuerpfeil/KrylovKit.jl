@@ -210,6 +210,7 @@ end
 struct CopyInBasisSpec <: AbstractBasisSpec end
 KrylovKit.allocate_basis(::CopyInBasisSpec, ::T, ::Int) where {T} = CopyInBasis{T}(T[])
 KrylovKit.copies_on_push(::Type{<:CopyInBasis}) = true
+KrylovKit._retains_proto(::Type{<:CopyInBasis}) = false
 _cib_dup(v::CountingVec) = _cv_new(copy(_cv_check(v)))
 _cib_dup(v::InnerProductVec) = InnerProductVec(_cib_dup(v.vec), v.dotf)
 Base.length(b::CopyInBasis) = length(b.slots)
@@ -1443,6 +1444,183 @@ end
     finally
         _CV_TRACKING[] = false
         _cv_reset!()
+        empty!(_FCV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
+
+struct ThrowingInplaceOp{M}
+    A::M
+    calls::Base.RefValue{Int}
+    boom_on::Int
+end
+ThrowingInplaceOp(A, boom_on::Int) = ThrowingInplaceOp(A, Ref(0), boom_on)
+(op::ThrowingInplaceOp)(v::CountingVec) = ((op.calls[] += 1) == op.boom_on && error("boom"); _cv_new(op.A * _cv_check(v)))
+KrylovKit._supports_inplace_apply(::ThrowingInplaceOp, ::CountingVec) = true
+function KrylovKit._apply_inplace!(y::CountingVec, op::ThrowingInplaceOp, x::CountingVec)
+    y === x && error("Aliasing hazard")
+    (op.calls[] += 1) == op.boom_on && error("boom")
+    mul!(_cv_check(y), op.A, _cv_check(x))
+    return y
+end
+
+@testset "Review regressions & bitwise parity" begin
+    m = 20
+    A_nsr = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m, j in 1:m]
+    A_sym = (A_nsr + A_nsr') / 2
+    A_spd = A_nsr + A_nsr' + 20.0 * I
+    x0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # 1a. Lanczos CopyInBasisSpec + full pool (pool_cap == 1) throwing on expand! after restart
+        _cv_reset!()
+        x0 = _cv_new(copy(x0_raw))
+        op_boom1 = ThrowingInplaceOp(A_sym, 5) # initialize (1), 3 expand! (2..4), initialize! (5? wait: krylovdim=4 => 3 expand! -> 4, shrink! -> initialize! at 5 or expand! at 6)
+        @test_throws ErrorException eigsolve(op_boom1, x0, 2, :SR, Lanczos(; krylovdim = 4, maxiter = 3, basis = CopyInBasisSpec(), verbosity = SILENT_LEVEL))
+        @test !x0.released && x0.release_count == 0
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+
+        # Throw specifically on first expand! after restart 1 (krylovdim=4 => calls 1..4 in iter 1, call 5 in first expand! after shrink!)
+        _cv_reset!()
+        x0 = _cv_new(copy(x0_raw))
+        op_boom2 = ThrowingInplaceOp(A_sym, 5)
+        @test_throws ErrorException eigsolve(op_boom2, x0, 2, :SR, Lanczos(; krylovdim = 4, maxiter = 3, basis = OrthonormalBasisSpec(), verbosity = SILENT_LEVEL))
+        @test !x0.released && x0.release_count == 0
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+
+        # 1b. Lanczos OrthonormalBasis with CountingOutOfPlaceVec throwing during expand!
+        _cv_reset!()
+        empty!(_CSV_REGISTRY)
+        cnt_csv = Ref(0)
+        f_csv_boom = v -> ((cnt_csv[] += 1) == 3 && error("boom"); _csv_new(A_sym * _csv_check(v)))
+        x0_csv = _csv_new(copy(x0_raw))
+        @test_throws ErrorException eigsolve(f_csv_boom, x0_csv, 2, :SR, Lanczos(; krylovdim = 4, maxiter = 2, verbosity = SILENT_LEVEL))
+        @test !x0_csv.released && x0_csv.release_count == 0
+        @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+        empty!(_CSV_REGISTRY)
+
+        # 2. GMRES _rmul_givens_chain! & fallback on singular Krylov breakdown do not double-free fact.r
+        for A_sing in ([1.0 0.0; 0.0 0.0], [1.0 0.0; 0.0 1.0e-15])
+            _cv_reset!()
+            b_sing = _cv_new([1.0, 1.0])
+            x0_sing = _cv_new([0.0, 0.0])
+            sol_s, info_s = linsolve(v -> _cv_new(A_sing * _cv_check(v)), b_sing, x0_sing, GMRES(; krylovdim = 2, maxiter = 2, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+            @test _assert_safety((b_sing, x0_sing), (sol_s, info_s.residual)) > 0
+
+            empty!(_RCV_REGISTRY)
+            br_sing = _rcv_new([1.0, 1.0])
+            xr_sing = _rcv_new([0.0, 0.0])
+            sol_rs, info_rs = linsolve(v -> _rcv_new(A_sing * _rcv_check(v)), br_sing, xr_sing, GMRES(; krylovdim = 2, maxiter = 2, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+            @test _assert_reg_safety(_RCV_REGISTRY, (br_sing, xr_sing), (sol_rs, info_rs.residual)) > 0
+            empty!(_RCV_REGISTRY)
+        end
+
+        # 3 & 4. Heterogeneous tuples, NamedTuple, InnerProductVec, and container-type preservation
+        b_het = (ComplexF64[1.0 + 0.5im, 2.0, 3.0, 4.0], Float64[1.0, 2.0, 3.0, 4.0])
+        x0_het = (zeros(ComplexF64, 4), zeros(Float64, 4))
+        for alg in (GMRES(; verbosity = SILENT_LEVEL), CG(; verbosity = SILENT_LEVEL), BiCGStab(; verbosity = SILENT_LEVEL))
+            sol_h, info_h = reallinsolve(identity, b_het, x0_het, alg)
+            @test info_h.converged == 1
+            @test sol_h isa Tuple{Vector{ComplexF64}, Vector{Float64}}
+            sol_hc, info_hc = linsolve(identity, b_het, x0_het, alg)
+            @test info_hc.converged == 1
+            @test sol_hc isa Tuple{Vector{ComplexF64}, Vector{ComplexF64}}
+        end
+
+        b_dense = ones(4)
+        x0_sp = sparsevec([1], [0.0], 4)
+        A_diag = Diagonal(fill(2.0, 4))
+        for alg in (GMRES(; verbosity = SILENT_LEVEL), CG(; verbosity = SILENT_LEVEL), BiCGStab(; verbosity = SILENT_LEVEL))
+            sol_sp, info_sp = linsolve(A_diag, b_dense, x0_sp, alg)
+            @test info_sp.converged == 1
+            @test sol_sp isa Vector{Float64}
+        end
+
+        x0_nt = (a = ComplexF64[1.0, 0.0, 0.0, 0.0], b = Float64[0.0, 1.0, 0.0, 0.0])
+        @test KrylovKit._unique_scalartype(typeof(x0_nt)) === nothing
+        @test KrylovKit._unique_scalartype(typeof(KrylovKit.RealVec(b_het))) === nothing
+        @test !KrylovKit._initialize_scale_fastpath(KrylovKit.RealVec(b_het), KrylovKit.RealVec(b_het), Float64)
+        for alg in (Arnoldi(; verbosity = SILENT_LEVEL), Lanczos(; verbosity = SILENT_LEVEL))
+            vals_het, vecs_het, info_het = eigsolve(identity, b_het, 1, :LM, alg)
+            @test info_het.converged >= 1
+            vals_nt, vecs_nt, info_nt = eigsolve(identity, x0_nt, 1, :LM, alg)
+            @test info_nt.converged >= 1
+        end
+
+        # 5. Arnoldi/Lanczos initialize preserves proto for ExactCopyInBasisSpec
+        for IterType in (LanczosIterator, ArnoldiIterator)
+            _cv_reset!()
+            x0 = _cv_new(copy(x0_raw))
+            it = IterType(v -> _cv_new(A_sym * _cv_check(v)), x0; basis = ExactCopyInBasisSpec(), maxdim = 6)
+            fact = initialize(it; verbosity = SILENT_LEVEL)
+            @test !fact.V.proto.released
+            @test !x0.released && !fact.r.released
+            KrylovKit._release_fact!(fact, (x0,))
+            @test !fact.V.proto.released
+            @test _count_leaked(_CV_REGISTRY, (x0,), ()) == 1
+            @test all(w -> w.release_count <= 1, values(_CV_REGISTRY))
+        end
+
+        # 6. LSMR with identity operator and CountingOutOfPlaceVec (guarding Av/Atu/u_old)
+        _cv_reset!()
+        empty!(_CSV_REGISTRY)
+        b_id = _csv_new(ones(4))
+        sol_id, info_id = lssolve((identity, identity), b_id, LSMR(; verbosity = SILENT_LEVEL))
+        @test info_id.converged == 1
+        @test !b_id.released && b_id.release_count == 0
+        @test !sol_id.released && !info_id.residual.released
+        @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+        empty!(_CSV_REGISTRY)
+
+        # Advisory (a): Restarted GMRES bitwise parity (ReleasingCountingVec _rmul_givens_chain! vs CountingVec _rmul!)
+        _cv_reset!()
+        empty!(_RCV_REGISTRY)
+        b_vec = copy(x0_raw)
+        x0_vec = zeros(m)
+        sol_cv, info_cv = linsolve(v -> _cv_new(A_nsr * _cv_check(v)), _cv_new(copy(x0_raw)), _cv_new(zeros(m)), GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        sol_rcv, info_rcv = linsolve(v -> _rcv_new(A_nsr * _rcv_check(v)), _rcv_new(copy(x0_raw)), _rcv_new(zeros(m)), GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_cv.converged == 1 && info_rcv.converged == 1
+        @test reinterpret.(UInt64, sol_rcv.data) == reinterpret.(UInt64, sol_cv.data)
+        @test reinterpret.(UInt64, info_rcv.residual.data) == reinterpret.(UInt64, info_cv.residual.data)
+        empty!(_RCV_REGISTRY)
+
+        # Advisory (b): AbstractMatrix in-place path (mul!) bitwise parity vs closure
+        sol_cg_mat, info_cg_mat = linsolve(A_spd, b_vec, x0_vec, CG(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 2.5, 1.5)
+        sol_cg_fn, info_cg_fn = linsolve(v -> A_spd * v, b_vec, x0_vec, CG(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 2.5, 1.5)
+        @test info_cg_mat.converged == 1
+        @test reinterpret.(UInt64, sol_cg_mat) == reinterpret.(UInt64, sol_cg_fn)
+        @test reinterpret.(UInt64, info_cg_mat.residual) == reinterpret.(UInt64, info_cg_fn.residual)
+
+        sol_bc_mat, info_bc_mat = linsolve(A_nsr, b_vec, x0_vec, BiCGStab(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 1.5, 2.0)
+        sol_bc_fn, info_bc_fn = linsolve(v -> A_nsr * v, b_vec, x0_vec, BiCGStab(; maxiter = 60, tol = 1.0e-12, verbosity = SILENT_LEVEL), 1.5, 2.0)
+        @test info_bc_mat.converged == 1
+        @test reinterpret.(UInt64, sol_bc_mat) == reinterpret.(UInt64, sol_bc_fn)
+        @test reinterpret.(UInt64, info_bc_mat.residual) == reinterpret.(UInt64, info_bc_fn.residual)
+
+        vals_lm, vecs_lm, info_lm = eigsolve(A_sym, b_vec, 3, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        vals_lf, vecs_lf, info_lf = eigsolve(v -> A_sym * v, b_vec, 3, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_lm.converged >= 3
+        @test vals_lm == vals_lf
+        @test all(reinterpret.(UInt64, vm) == reinterpret.(UInt64, vf) for (vm, vf) in zip(vecs_lm, vecs_lf))
+
+        # Mixed ComplexF64 matrix with real Float64 x0 (Lanczos/CG/GMRES)
+        A_hc = ComplexF64.(A_spd) + 0.1im * (A_nsr - A_nsr')
+        vals_hc_m, vecs_hc_m, info_hc_m = eigsolve(A_hc, b_vec, 3, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        vals_hc_f, vecs_hc_f, info_hc_f = eigsolve(v -> A_hc * v, b_vec, 3, :SR, Lanczos(; krylovdim = 7, maxiter = 30, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_hc_m.converged >= 3
+        @test vals_hc_m == vals_hc_f
+        @test all(reinterpret.(UInt64, real.(vm)) == reinterpret.(UInt64, real.(vf)) && reinterpret.(UInt64, imag.(vm)) == reinterpret.(UInt64, imag.(vf)) for (vm, vf) in zip(vecs_hc_m, vecs_hc_f))
+
+        sol_hc_gm, _ = linsolve(A_hc, b_vec, x0_vec, GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        sol_hc_gf, _ = linsolve(v -> A_hc * v, b_vec, x0_vec, GMRES(; krylovdim = 5, maxiter = 25, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test reinterpret.(UInt64, real.(sol_hc_gm)) == reinterpret.(UInt64, real.(sol_hc_gf))
+        @test reinterpret.(UInt64, imag.(sol_hc_gm)) == reinterpret.(UInt64, imag.(sol_hc_gf))
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        empty!(_CSV_REGISTRY)
         empty!(_FCV_REGISTRY)
         KrylovKit.set_num_threads(prev_nt)
     end
