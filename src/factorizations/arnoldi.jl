@@ -159,6 +159,23 @@ function Base.iterate(iter::ArnoldiIterator, state)
     end
 end
 
+# Unique scalar type of `X`, or `nothing` when undefined (e.g. heterogeneous tuples such as
+# `Tuple{Vector{ComplexF64}, Vector{Float64}}`, where `scalartype` throws).
+_unique_scalartype(::Type{X}) where {X} = scalartype(X)
+function _unique_scalartype(::Type{X}) where {X <: Tuple}
+    Ss = map(_unique_scalartype, fieldtypes(X))
+    (isempty(Ss) || any(isnothing, Ss) || !allequal(Ss)) && return nothing
+    return first(Ss)
+end
+
+# `true` iff `scale(x₀, 1 / β₀)` already has the Krylov vector type produced by
+# `add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)` with `α::T`, so `initialize` may skip the dummy zero.
+function _initialize_scale_fastpath(x₀, Ax₀, ::Type{T}) where {T}
+    typeof(x₀) == typeof(Ax₀) || return false
+    S = _unique_scalartype(typeof(x₀))
+    return S !== nothing && S == promote_type(S, T)
+end
+
 function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbosity[])
     # initialize without using eltype
     x₀ = iter.x₀
@@ -169,7 +186,7 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     T = typeof(α) # scalar type of the Rayleigh quotient
     # this line determines the vector type that we will henceforth use
     # vector scalar type can be different from `T`, e.g. for real inner products
-    if typeof(x₀) == typeof(Ax₀) && scalartype(typeof(x₀)) == promote_type(scalartype(typeof(x₀)), T)
+    if _initialize_scale_fastpath(x₀, Ax₀, T)
         v = scale(x₀, 1 / β₀)
     else
         v = add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)
