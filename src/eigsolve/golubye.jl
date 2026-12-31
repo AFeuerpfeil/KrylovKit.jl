@@ -17,6 +17,8 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
     v = scale(x₀, invβ₀)
     av = scale!!(zerovector(v), ax₀, invβ₀)
     bv = scale!!(zerovector(v), bx₀, invβ₀)
+    _release_if_unaliased!(ax₀, (x₀, v, av, bv, bx₀))
+    _release_if_unaliased!(bx₀, (x₀, v, av, bv))
     ρ = checkhermitian(xax) / checkposdef(xbx)
     r = add!!(av, bv, -ρ)
     tol::typeof(ρ) = alg.tol
@@ -85,6 +87,10 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             howmany′ = K
         end
         if K == krylovdim - converged || β <= tol # process
+            if !_basis_contains_ref(V, r) && !_vec_contains_ref(BV, r) &&
+                    !_vec_contains_ref(vectors, r) && !_vec_contains_ref(residuals, r)
+                _release_if_unaliased!(r, (x₀, vold, v, bv))
+            end
             if numiter > 1
                 # add vold - v, or thus just vold as v is first vector in subspace
                 v, = orthonormalize!!(vold, V, alg.orth)
@@ -130,10 +136,27 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             xold = V[1]
 
             converged = 0
+            for i in eachindex(vectors)
+                vi = vectors[i]
+                if vi !== x₀ && vi !== vold && vi !== v && vi !== r &&
+                        !_basis_contains_ref(V, vi) && !_vec_contains_ref(BV, vi) &&
+                        !_vec_contains_ref_range(vectors, i - 1, vi)
+                    release!(vi)
+                end
+            end
+            for i in eachindex(residuals)
+                ri = residuals[i]
+                if ri !== x₀ && ri !== vold && ri !== v && ri !== r &&
+                        !_basis_contains_ref(V, ri) && !_vec_contains_ref(BV, ri) &&
+                        !_vec_contains_ref(vectors, ri) && !_vec_contains_ref_range(residuals, i - 1, ri)
+                    release!(ri)
+                end
+            end
             resize!(values, 0)
             resize!(vectors, 0)
             resize!(residuals, 0)
             resize!(normresiduals, 0)
+            v_unpushed = false
             for k in 1:K
                 z = view(Z, :, p[k])
                 v = unproject!!(zerovector(vold), V, z)
@@ -141,22 +164,46 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                 numops += 1
                 ρ = checkhermitian(inner(v, av)) / checkposdef(inner(v, bv))
                 r = add!!(av, bv, -ρ)
+                if !_basis_contains_ref(V, av) && !_vec_contains_ref(BV, av) &&
+                        !_vec_contains_ref(vectors, av) && !_vec_contains_ref(residuals, av)
+                    _release_if_unaliased!(av, (x₀, vold, v, bv, r))
+                end
                 β = norm(r)
 
                 if β < tol * norm(z)
                     converged += 1
                 elseif numiter < maxiter
+                    v_unpushed = true
                     break # in last iteration, keep adding nonconverged vectors up to howmany
                 end
                 push!(values, ρ)
                 push!(vectors, v)
                 push!(residuals, r)
                 push!(normresiduals, β)
+                if (k < K || converged >= howmany′ || numiter == maxiter) &&
+                        !_basis_contains_ref(V, bv) && !_vec_contains_ref(BV, bv) &&
+                        !_vec_contains_ref(vectors, bv) && !_vec_contains_ref(residuals, bv)
+                    _release_if_unaliased!(bv, (x₀, vold, v, r))
+                end
                 if (k == howmany′ && numiter == maxiter)
                     break
                 end
             end
             if converged >= howmany′
+                if v_unpushed
+                    if !_basis_contains_ref(V, v) && !_vec_contains_ref(BV, v) &&
+                            !_vec_contains_ref(vectors, v) && !_vec_contains_ref(residuals, v)
+                        _release_if_unaliased!(v, (x₀, vold))
+                    end
+                    if !_basis_contains_ref(V, bv) && !_vec_contains_ref(BV, bv) &&
+                            !_vec_contains_ref(vectors, bv) && !_vec_contains_ref(residuals, bv)
+                        _release_if_unaliased!(bv, (x₀, vold, v))
+                    end
+                    if !_basis_contains_ref(V, r) && !_vec_contains_ref(BV, r) &&
+                            !_vec_contains_ref(vectors, r) && !_vec_contains_ref(residuals, r)
+                        _release_if_unaliased!(r, (x₀, vold, v, bv))
+                    end
+                end
                 howmany′ = converged
                 break
             end
@@ -186,7 +233,7 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             numiter == maxiter && break
             if V isa OrthonormalBasis
                 for vi in V.basis
-                    if vi !== xold && vi !== vold && vi !== v && vi !== r && vi !== x₀ &&
+                    if vi !== vold && vi !== v && vi !== r && vi !== x₀ &&
                             !_vec_contains_ref(vectors, vi) && !_vec_contains_ref(residuals, vi)
                         release!(vi)
                     end
@@ -197,7 +244,7 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             end
             for i in eachindex(BV)
                 bvi = BV[i]
-                if bvi !== xold && bvi !== vold && bvi !== bv && bvi !== v && bvi !== r &&
+                if bvi !== vold && bvi !== bv && bvi !== v && bvi !== r &&
                         bvi !== x₀ && !_vec_contains_ref(vectors, bvi) && !_vec_contains_ref(residuals, bvi)
                     release!(bvi)
                 end

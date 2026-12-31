@@ -193,11 +193,19 @@ function initialize(
     x₀ = X₀[1]
     Ax₀ = apply(A, x₀) # one extra application of the operator: can be avoided but is it worth it?
     α = inner(x₀, Ax₀) / β₀ # this value has no meaning, we only care about its type
-    X₁ = Block(map(Base.Fix2(scale, one(α)), X₀.vec))
+    X₁_all = Block(map(Base.Fix2(scale, one(α)), X₀.vec))
+    _vec_contains_ref(X₀.vec, Ax₀) || _vec_contains_ref(X₁_all.vec, Ax₀) || release!(Ax₀)
 
     # Orthogonalization of the initial block
-    _, good_idx, _ = block_qr!(X₁, iter.qr_tol)
-    X₁ = X₁[good_idx]
+    _, good_idx, _ = block_qr!(X₁_all, iter.qr_tol)
+    X₁ = X₁_all[good_idx]
+    for i in eachindex(X₁_all.vec)
+        xi = X₁_all.vec[i]
+        if !_vec_contains_ref(X₁.vec, xi) && !_vec_contains_ref(X₀.vec, xi) &&
+                !_vec_contains_ref_range(X₁_all.vec, i - 1, xi)
+            release!(xi)
+        end
+    end
     V = allocate_basis(iter.basis, first(X₁), maxdim)
     push!(V, X₁)
     bs = length(X₁) # block size of the first block
@@ -212,6 +220,16 @@ function initialize(
     for j in 1:length(X₁)
         for i in 1:length(X₁)
             AX₁[j] = add!!(AX₁[j], X₁[i], -M₁[i, j])
+        end
+    end
+    if copies_on_push(typeof(V))
+        # Skip index 1: `first(X₁)` may be retained as `V.proto` (e.g. `StridedBasis`).
+        for i in 2:length(X₁.vec)
+            xi = X₁.vec[i]
+            if !_vec_contains_ref(X₀.vec, xi) && !_vec_contains_ref(AX₁.vec, xi) &&
+                    !_vec_contains_ref_range(X₁.vec, i - 1, xi)
+                release!(xi)
+            end
         end
     end
     norm_R = norm(AX₁)
@@ -238,6 +256,13 @@ function expand!(
         _, good_idx, is_drift = block_qr!(R, iter.qr_tol)
         B = block_inner(R[good_idx], Rcopy) # Make sure R = XB
     end
+    for i in eachindex(Rcopy.vec)
+        rc = Rcopy.vec[i]
+        if !_vec_contains_ref(R.vec, rc) && !_basis_contains_ref(V, rc) &&
+                !_vec_contains_ref(iter.x₀.vec, rc) && !_vec_contains_ref_range(Rcopy.vec, i - 1, rc)
+            release!(rc)
+        end
+    end
 
     bs_next = length(good_idx)
     push!(V, R[good_idx])
@@ -256,6 +281,13 @@ function expand!(
     state.norm_R = norm(Rnext)
     state.k += bs_next
     state.R_size = bs_next
+    for i in eachindex(R.vec)
+        ri = R.vec[i]
+        if !_basis_contains_ref(V, ri) && !_vec_contains_ref(Rnext.vec, ri) &&
+                !_vec_contains_ref(iter.x₀.vec, ri) && !_vec_contains_ref_range(R.vec, i - 1, ri)
+            release!(ri)
+        end
+    end
 
     if verbosity > EACHITERATION_LEVEL
         @info "BlockLanczos expansion to dimension $(state.k): subspace normres = $(normres2string(state.norm_R))"

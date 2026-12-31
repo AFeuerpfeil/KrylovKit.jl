@@ -145,10 +145,13 @@ function LinearAlgebra.rmul!(b::Basis, H::Householder)
     r = H.r
     β = H.β
     iszero(β) && return b
-    w = zerovector(b[first(r)])
+    w0 = zerovector(b[first(r)])
+    w = w0
     @inbounds begin
         w = unproject!!(w, b, v, 1, 0, r)
         b = rank1update!(b, w, v, -β, 1, r)
     end
+    _release_if_unaliased!(w0, (w,))
+    release!(w)
     return b
 end
