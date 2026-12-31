@@ -11,7 +11,12 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
     _release_if_unaliased!(r, (r_new, b, x₀))
     _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
-    x = scale(x₀, one(scalartype(r)))
+    if typeof(x₀) === typeof(r)
+        Sr = _unique_scalartype(typeof(r))
+        x = scale(x₀, Sr === nothing ? one(T) : one(Sr))
+    else
+        x = scale!!(zerovector(r), x₀, 1)
+    end
     normr = norm(r)
     S = typeof(normr)
 

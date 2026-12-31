@@ -80,6 +80,7 @@ function LinearAlgebra.dot(v::InnerProductVec{F}, w::InnerProductVec{F}) where {
 end
 
 VectorInterface.scalartype(::Type{<:InnerProductVec{F, T}}) where {F, T} = scalartype(T)
+_unique_scalartype(::Type{<:InnerProductVec{F, T}}) where {F, T} = _unique_scalartype(T)
 
 function VectorInterface.zerovector(v::InnerProductVec, T::Type{<:Number})
     return InnerProductVec(zerovector(v.vec, T), v.dotf)

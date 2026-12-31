@@ -161,12 +161,20 @@ end
 
 # Unique scalar type of `X`, or `nothing` when undefined (e.g. heterogeneous tuples such as
 # `Tuple{Vector{ComplexF64}, Vector{Float64}}`, where `scalartype` throws).
-_unique_scalartype(::Type{X}) where {X} = scalartype(X)
+function _unique_scalartype(::Type{X}) where {X}
+    return try
+        scalartype(X)
+    catch
+        nothing
+    end
+end
+_unique_scalartype(::Type{X}) where {X <: AbstractArray{<:Number}} = eltype(X)
 function _unique_scalartype(::Type{X}) where {X <: Tuple}
     Ss = map(_unique_scalartype, fieldtypes(X))
     (isempty(Ss) || any(isnothing, Ss) || !allequal(Ss)) && return nothing
     return first(Ss)
 end
+_unique_scalartype(::Type{<:NamedTuple{<:Any, T}}) where {T} = _unique_scalartype(T)
 
 # `true` iff `scale(x₀, 1 / β₀)` already has the Krylov vector type produced by
 # `add!!(scale(Ax₀, zero(α)), x₀, 1 / β₀)` with `α::T`, so `initialize` may skip the dummy zero.
@@ -218,7 +226,7 @@ function initialize(iter::ArnoldiIterator; verbosity::Int = KrylovDefaults.verbo
     end
     V = allocate_basis(iter.basis, v, iter.maxdim)
     push!(V, v)
-    copies_on_push(typeof(V)) && !(V isa StridedBasis) && _release_if_unaliased!(v, (x₀, r))
+    copies_on_push(typeof(V)) && !_retains_proto(typeof(V)) && _release_if_unaliased!(v, (x₀, r))
     H = T[α, β]
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"
