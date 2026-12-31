@@ -68,11 +68,15 @@ end
 Store `α * x` into existing slot `i` of basis `b`, allowing copy-in / out-of-core bases to
 avoid a wasted read-before-write. Default fallback writes back `scale!!(b[i], x, α)`.
 """
-function setscaled!(b::Basis, i::Int, x, α::Number)
-    old = b[i]
+function setscaled!(b::OrthonormalBasis, i::Int, x, α::Number)
+    old = b.basis[i]
     new = scale!!(old, x, α)
-    b[i] = new
+    b.basis[i] = new
     old !== new && old !== x && release!(old)
+    return b
+end
+function setscaled!(b::Basis, i::Int, x, α::Number)
+    b[i] = scale!!(b[i], x, α)
     return b
 end
 
