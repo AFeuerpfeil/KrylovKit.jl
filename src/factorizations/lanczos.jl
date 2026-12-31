@@ -258,7 +258,7 @@ function initialize(iter::LanczosIterator; verbosity::Int = KrylovDefaults.verbo
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, zero(β), β)
     V = allocate_basis(iter.basis, v, iter.keepvecs ? iter.maxdim : 2)
     push!(V, v)
-    copies_on_push(typeof(V)) && !(V isa StridedBasis) && _release_if_unaliased!(v, (x₀, r))
+    copies_on_push(typeof(V)) && !_retains_proto(typeof(V)) && _release_if_unaliased!(v, (x₀, r))
     αs = [real(α)]
     βs = [β]
     if verbosity > EACHITERATION_LEVEL
@@ -280,22 +280,33 @@ function initialize!(
     βs = empty!(state.βs)
 
     setscaled!(V, 1, x₀, 1 / norm(x₀))
+    old_r_eligible = !r_aliased && old_r !== x₀ && !_basis_contains_ref(V, old_r)
     old_r_recycled = false
-    if !r_aliased && pool !== nothing && old_r !== x₀ && !_basis_contains_ref(V, old_r)
-        _pool_release!(pool, old_r, pool_cap)
+    if old_r_eligible && pool isa Vector && length(pool) < pool_cap &&
+            _supports_inplace_apply(iter.operator, V[1]) && old_r isa eltype(pool) &&
+            !_vec_contains_ref(pool, old_r)
+        push!(pool, old_r)
         old_r_recycled = true
     end
-    w = _apply_with_pool(iter.operator, V[1], pool)
-    r, α = orthogonalize!!(w, V[1], iter.orth)
-    β = norm(r)
+    r, α, β = try
+        w = _apply_with_pool(iter.operator, V[1], pool)
+        r_, α_ = orthogonalize!!(w, V[1], iter.orth)
+        r_, α_, norm(r_)
+    catch
+        if old_r_recycled
+            idx = findfirst(x -> x === old_r, pool)
+            idx !== nothing && deleteat!(pool, idx)
+        end
+        rethrow()
+    end
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, zero(β), β)
 
     state.k = 1
     push!(αs, real(α))
     push!(βs, β)
     state.r = r
-    if !old_r_recycled && !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
-        release!(old_r)
+    if !old_r_recycled && old_r_eligible && old_r !== r
+        _pool_release!(pool, old_r, pool_cap)
     end
     if verbosity > EACHITERATION_LEVEL
         @info "Lanczos initiation at dimension 1: subspace normres = $(normres2string(β))"
@@ -311,12 +322,23 @@ function expand!(
     V = state.V
     r = state.r
     pushscaled!!(V, r, 1 / βold)
+    r_eligible = r !== iter.x₀ && !_basis_contains_ref(V, r)
     r_recycled = false
-    if pool !== nothing && r !== iter.x₀ && !_basis_contains_ref(V, r)
-        _pool_release!(pool, r, pool_cap)
+    if r_eligible && pool isa Vector && length(pool) < pool_cap &&
+            _supports_inplace_apply(iter.operator, V[end]) && r isa eltype(pool) &&
+            !_vec_contains_ref(pool, r)
+        push!(pool, r)
         r_recycled = true
     end
-    r_new, α, β = lanczosrecurrence(iter.operator, V, βold, iter.orth, pool)
+    r_new, α, β = try
+        lanczosrecurrence(iter.operator, V, βold, iter.orth, pool)
+    catch
+        if r_recycled
+            idx = findfirst(x -> x === r, pool)
+            idx !== nothing && deleteat!(pool, idx)
+        end
+        rethrow()
+    end
     verbosity >= WARN_LEVEL && warn_nonhermitian(α, βold, β)
 
     αs = push!(state.αs, real(α))
@@ -326,7 +348,7 @@ function expand!(
 
     state.k += 1
     state.r = r_new
-    if !r_recycled && r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
+    if !r_recycled && r_eligible && r !== r_new
         _pool_release!(pool, r, pool_cap)
     end
     if verbosity > EACHITERATION_LEVEL

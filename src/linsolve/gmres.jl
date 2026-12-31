@@ -14,7 +14,12 @@ function linsolve(operator, b, x₀, alg::GMRES, a₀::Number = 0, a₁::Number 
     _release_if_unaliased!(r, (r_new, b, x₀))
     _release_if_unaliased!(y₀, (r_new, b, x₀))
     r = r_new
-    x = scale(x₀, one(scalartype(r)))
+    if typeof(x₀) === typeof(r)
+        Sr = _unique_scalartype(typeof(r))
+        x = scale(x₀, Sr === nothing ? one(T) : one(Sr))
+    else
+        x = scale!!(zerovector(r), x₀, 1)
+    end
     β = norm(r)
     S = typeof(β)
 
@@ -192,8 +197,19 @@ function _gmres_loop!(
                 # Recompute residual without reevaluating operator
                 w = residual(fact)
                 pushscaled!!(V, w, 1 / normres(fact))
-                if V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
-                    _rmul_givens_chain!(V, gs, k, pool, pool_cap)
+                if is_gpu_like && V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array}) && k >= 1
+                    _rmul_givens_chain!(V, gs, k, pool, pool_cap, w)
+                elseif V isa OrthonormalBasis && !(V isa OrthonormalBasis{<:Array})
+                    for i in 1:k
+                        G = gs[i]'
+                        q1, q2 = V.basis[G.i1], V.basis[G.i2]
+                        q1′ = add(q1, q2, -conj(G.s), G.c)
+                        q2′ = add!!(q2, q1, G.s, G.c)
+                        V.basis[G.i1] = q1′
+                        V.basis[G.i2] = q2′
+                        q1 !== q1′ && q1 !== w && release!(q1)
+                        q2 !== q2′ && q2 !== w && release!(q2)
+                    end
                 else
                     for i in 1:k
                         rmul!(V, gs[i]')
@@ -298,11 +314,9 @@ function _gmres_loop!(
     return x, r, β, converged, numiter, numops, r_released
 end
 
-function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::Int)
+function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::Int, keep = nothing)
     # Reuse a single scratch vector across all `k` Givens rotations instead of allocating
     # a fresh `q1′` per rotation (for non-Array GPU/wrapper bases).
-    G1 = gs[1]'
-    q1, q2 = b.basis[G1.i1], b.basis[G1.i2]
     tmp = (pool isa Vector && !isempty(pool)) ? pop!(pool) : nothing
     for i in 1:k
         G = gs[i]'
@@ -322,8 +336,12 @@ function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::In
         end
         q2′ = add!!(q2, q1, G.s, G.c)
         b.basis[G.i1] = q1′
-        _replace_slot!(b, G.i2, q2′, pool, pool_cap)
-        tmp = !_vec_contains_ref(b.basis, q1) ? q1 : nothing
+        old_q2 = b.basis[G.i2]
+        b.basis[G.i2] = q2′
+        if old_q2 !== q2′ && old_q2 !== keep
+            _pool_release!(pool, old_q2, pool_cap)
+        end
+        tmp = (q1 !== keep && !_vec_contains_ref(b.basis, q1)) ? q1 : nothing
     end
     tmp !== nothing && _pool_release!(pool, tmp, pool_cap)
     return b
