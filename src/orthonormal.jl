@@ -221,7 +221,7 @@ function _truncate!(b::OrthonormalBasis, k::Int, pool::Vector, maxsize::Int)
     if len > k
         @inbounds for i in (k + 1):len
             v = b.basis[i]
-            if !_vec_contains_ref_range(b.basis, k, v)
+            if !_vec_contains_ref_range(b.basis, i - 1, v)
                 _pool_release!(pool, v, maxsize)
             end
         end

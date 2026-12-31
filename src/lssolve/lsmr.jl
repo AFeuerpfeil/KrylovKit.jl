@@ -66,7 +66,7 @@ function lssolve(operator, b, alg::LSMR, λ_::Real = 0)
     λ::S = convert(S, λ_)
 
     return try
-        _lsmr_loop!(operator, u₀, V, Vv, K, u, v, v, x, r, h, h̄, Ah, Ah̄, α, β, ᾱ, ρ, ρ̄, θ, c̄, s̄, ζ̄, tol, maxiter, λ, numops, numiter, alg)
+        _lsmr_loop!(operator, u₀, V, Vv, K, u, v, copies_on_push(typeof(V)) ? v : nothing, x, r, h, h̄, Ah, Ah̄, α, β, ᾱ, ρ, ρ̄, θ, c̄, s̄, ζ̄, tol, maxiter, λ, numops, numiter, alg)
     finally
         release_basis!(V)
         copies_on_push(typeof(V)) && _release_if_unaliased!(v, (u₀,))
@@ -120,7 +120,11 @@ function _lsmr_loop!(operator, u₀, V, Vv, K, u, v, v_proto, x, r, h, h̄, Ah, 
                     else
                         slot = mod1(numiter + 1, K)
                         # `apply_normal` may return its input, so `u` can alias the evicted slot
-                        V[slot] === u ? (V[slot] = v) : _replace_slot!(V, slot, v)
+                        if V isa OrthonormalBasis && V.basis[slot] === u
+                            V.basis[slot] = v
+                        else
+                            _replace_slot!(V, slot, v)
+                        end
                     end
                 end
             end

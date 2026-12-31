@@ -1734,9 +1734,42 @@ end
         _cv_reset!()
         b5 = _cv_new(ones(5))
         D5 = Diagonal(1.0:5.0)
-        sol5, _ = lssolve((identity, v -> _cv_new(D5 * _cv_check(v))), b5, LSMR(; krylovdim = 1, maxiter = 2, verbosity = SILENT_LEVEL))
-        @test !b5.released && !sol5.released
+        sol5, info5 = lssolve((identity, v -> _cv_new(D5 * _cv_check(v))), b5, LSMR(; krylovdim = 1, maxiter = 2, verbosity = SILENT_LEVEL))
+        @test !b5.released && !sol5.released && !info5.residual.released
         @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test _count_leaked(_CV_REGISTRY, (b5,), (sol5, info5.residual)) == 0
+        # A'. copy-in bases: no clone leak on slot replacement (`CopyInBasis.setindex!` drops
+        # overwritten clones by design, so exact accounting uses `ExactCopyInBasisSpec`)
+        for bspec in (CopyInBasisSpec(), ExactCopyInBasisSpec())
+            _cv_reset!()
+            b5c = _cv_new(ones(5))
+            sol5c, info5c = lssolve((identity, v -> _cv_new(D5 * _cv_check(v))), b5c, LSMR(; krylovdim = 1, maxiter = 3, verbosity = SILENT_LEVEL, basis = bspec))
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+            bspec isa ExactCopyInBasisSpec && @test _count_leaked(_CV_REGISTRY, (b5c,), (sol5c, info5c.residual)) == 0
+        end
+
+        # C(c). GKL `initialize!` with `state.r === V[1]` (identity normal op) or `state.r === U[1]`
+        _cv_reset!()
+        u0g = _cv_new(collect(1.0:5.0))
+        opg = (identity, v -> _cv_new(copy(_cv_check(v))))
+        itg = GKLIterator(opg, u0g)
+        gfact = initialize(itg)
+        initialize!(itg, gfact)
+        initialize!(itg, gfact)
+        KrylovKit._release_fact!(gfact, (u0g,))
+        @test !u0g.released && all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        for opu in (opg, (identity, v -> error("boom")))
+            _cv_reset!()
+            u1 = _cv_new([1.0, 0.0, 0.0, 0.0, 0.0])
+            v1 = _cv_new([0.0, 1.0, 0.0, 0.0, 0.0])
+            ufact = KrylovKit.GKLFactorization(1, OrthonormalBasis([u1]), OrthonormalBasis([v1]), [1.0], [0.0], u1)
+            try
+                initialize!(GKLIterator(opu, u0g), ufact)
+            catch
+            end
+            KrylovKit._release_fact!(ufact, (u0g,))
+            @test !u0g.released && all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        end
 
         # C(a). `V[1] === state.r` with out-of-place `scale!!`, throwing operator in `initialize!`
         empty!(_CSV_REGISTRY)

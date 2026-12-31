@@ -256,12 +256,12 @@ function initialize!(
         verbosity::Int = KrylovDefaults.verbosity[]
     )
     U = state.U
-    old_r = state.r
-    r_aliased = _basis_contains_ref(U, old_r)
-    truncate!(U, 1)
-    r_aliased && !_basis_contains_ref(U, old_r) && (state.r = U[1]) # never leave `state.r` dangling
     V = state.V
+    old_r = state.r
+    r_aliased = _basis_contains_ref(U, old_r) || _basis_contains_ref(V, old_r)
+    truncate!(U, 1)
     truncate!(V, 0)
+    r_aliased && !_basis_contains_ref(U, old_r) && (state.r = U[1]) # never leave `state.r` dangling
     αs = empty!(state.αs)
     βs = empty!(state.βs)
 
@@ -326,7 +326,7 @@ function shrink!(state::GKLFactorization, k; verbosity::Int = KrylovDefaults.ver
     U = state.U
     V = state.V
     old_r = state.r
-    r_aliased = _basis_contains_ref(U, old_r)
+    r_aliased = _basis_contains_ref(U, old_r) || _basis_contains_ref(V, old_r)
     truncate!(U, k + 1)
     truncate!(V, k)
     r = pop!(U)

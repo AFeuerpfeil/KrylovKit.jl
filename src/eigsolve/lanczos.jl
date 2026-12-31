@@ -87,8 +87,8 @@ function _lanczos_loop!(
                 f[1] = β
                 converged = Int(β <= tol)
             else
-                K < krylovdim && (T = copy(T)) # `tridiageigh!` overwrites `T`, which views `fact`
-                D, U = tridiageigh!(T, U)
+                # `tridiageigh!` overwrites `T`, which views `fact`
+                D, U = K < krylovdim ? tridiageigh!(copy(T), U) : tridiageigh!(T, U)
                 by, rev = eigsort(which)
                 p = sortperm(D; by = by, rev = rev)
                 D, U = permuteeig!(D, U, p)

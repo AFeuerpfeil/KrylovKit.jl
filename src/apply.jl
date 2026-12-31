@@ -50,7 +50,12 @@ end
 @inline function _apply_with_pool(operator, x, pool::Vector)
     if !isempty(pool) && _supports_inplace_apply(operator, x)
         slot = pop!(pool)
-        w = _apply_inplace!(slot, operator, x)
+        w = try
+            _apply_inplace!(slot, operator, x)
+        catch
+            push!(pool, slot)
+            rethrow()
+        end
         if w !== nothing
             w !== slot && _pool_release!(pool, slot)
             return w
