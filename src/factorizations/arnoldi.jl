@@ -246,19 +246,30 @@ function initialize!(
     H = empty!(state.H)
 
     setscaled!(V, 1, x₀, 1 / norm(x₀))
+    old_r_eligible = !r_aliased && old_r !== x₀ && !_basis_contains_ref(V, old_r)
     old_r_recycled = false
-    if !r_aliased && pool !== nothing && old_r !== x₀ && !_basis_contains_ref(V, old_r)
-        _pool_release!(pool, old_r, pool_cap)
+    if old_r_eligible && pool isa Vector && length(pool) < pool_cap &&
+            _supports_inplace_apply(iter.operator, V[1]) && old_r isa eltype(pool) &&
+            !_vec_contains_ref(pool, old_r)
+        push!(pool, old_r)
         old_r_recycled = true
     end
-    w = _apply_with_pool(iter.operator, V[1], pool)
-    r, α = orthogonalize!!(w, V[1], iter.orth)
-    β = norm(r)
+    r, α, β = try
+        w = _apply_with_pool(iter.operator, V[1], pool)
+        r_, α_ = orthogonalize!!(w, V[1], iter.orth)
+        r_, α_, norm(r_)
+    catch
+        if old_r_recycled
+            idx = findfirst(x -> x === old_r, pool)
+            idx !== nothing && deleteat!(pool, idx)
+        end
+        rethrow()
+    end
     state.k = 1
     push!(H, α, β)
     state.r = r
-    if !old_r_recycled && !r_aliased && old_r !== r && old_r !== x₀ && !_basis_contains_ref(V, old_r)
-        release!(old_r)
+    if !old_r_recycled && old_r_eligible && old_r !== r
+        _pool_release!(pool, old_r, pool_cap)
     end
     if verbosity > EACHITERATION_LEVEL
         @info "Arnoldi initiation at dimension 1: subspace normres = $(normres2string(β))"
@@ -277,17 +288,28 @@ function expand!(
     r = state.r
     β = normres(state)
     pushscaled!!(V, r, 1 / β)
+    r_eligible = r !== iter.x₀ && !_basis_contains_ref(V, r)
     r_recycled = false
-    if pool !== nothing && r !== iter.x₀ && !_basis_contains_ref(V, r)
-        _pool_release!(pool, r, pool_cap)
+    if r_eligible && pool isa Vector && length(pool) < pool_cap &&
+            _supports_inplace_apply(iter.operator, last(V)) && r isa eltype(pool) &&
+            !_vec_contains_ref(pool, r)
+        push!(pool, r)
         r_recycled = true
     end
     m = length(H)
     resize!(H, m + k + 1)
-    r_new, β = arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth, pool)
+    r_new, β = try
+        arnoldirecurrence!!(iter.operator, V, view(H, (m + 1):(m + k)), iter.orth, pool)
+    catch
+        if r_recycled
+            idx = findfirst(x -> x === r, pool)
+            idx !== nothing && deleteat!(pool, idx)
+        end
+        rethrow()
+    end
     H[m + k + 1] = β
     state.r = r_new
-    if !r_recycled && r !== r_new && r !== iter.x₀ && !_basis_contains_ref(V, r)
+    if !r_recycled && r_eligible && r !== r_new
         _pool_release!(pool, r, pool_cap)
     end
     if verbosity > EACHITERATION_LEVEL
