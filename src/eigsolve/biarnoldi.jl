@@ -244,6 +244,11 @@ function _bischursolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArno
             iter, fact, howmany, which, alg, krylovdim, maxiter, tol,
             HH, KK, QQ, ZZ, Wᴴvv, Vᴴww, MM, MMQQ, ZZMMQQ, numiter, numops, v₀, w₀
         )
+        rV_ret, rW_ret = res[4]
+        _basis_contains_ref(fact.VH.V, fact.VH.r) ||
+            _release_if_unaliased!(fact.VH.r, (rV_ret, rW_ret, v₀, w₀))
+        _basis_contains_ref(fact.WK.V, fact.WK.r) ||
+            _release_if_unaliased!(fact.WK.r, (rV_ret, rW_ret, v₀, w₀, fact.VH.r))
         ok = true
         res
     finally

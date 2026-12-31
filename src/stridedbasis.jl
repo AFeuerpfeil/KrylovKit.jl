@@ -1355,9 +1355,11 @@ function LinearAlgebra.rmul!(b::StridedBasis, H::Householder)
     β = H.β
     iszero(β) && return b
     length(r) == 0 && return b
-    w = zerovector(b[first(r)])
-    w = unproject!!(w, b, v, true, false, r)
+    w0 = zerovector(b[first(r)])
+    w = unproject!!(w0, b, v, true, false, r)
     rank1update!(b, w, v, -β, true, r)
+    _release_if_unaliased!(w0, (w,))
+    release!(w)
     return b
 end
 

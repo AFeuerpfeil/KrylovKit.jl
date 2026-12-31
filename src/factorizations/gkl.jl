@@ -277,6 +277,7 @@ function initialize!(
 
     state.k = 1
     push!(V, v)
+    copies_on_push(typeof(V)) && _release_if_unaliased!(v, (u, r, iter.u₀))
     push!(αs, α)
     push!(βs, β)
     state.r = r
@@ -300,6 +301,7 @@ function expand!(
     v, r_new, α, β = gklrecurrence(iter.operator, U, V, βold, iter.orth)
 
     push!(V, v)
+    copies_on_push(typeof(V)) && _release_if_unaliased!(v, (r, r_new, iter.u₀))
     push!(state.αs, α)
     push!(state.βs, β)
 

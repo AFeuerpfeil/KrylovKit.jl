@@ -1262,3 +1262,188 @@ end
         KrylovKit.set_num_threads(prev_nt)
     end
 end
+
+# Copy-in basis that borrows slots on `getindex` (like `StridedBasis.colvecs`) and releases
+# overwritten slots on `setindex!`, enabling exact live-allocation accounting for
+# `copies_on_push == true` paths.
+mutable struct ExactCopyInBasis{T} <: Basis{T}
+    slots::Vector{T}
+    proto::T
+end
+struct ExactCopyInBasisSpec <: AbstractBasisSpec end
+KrylovKit.allocate_basis(::ExactCopyInBasisSpec, proto::T, ::Int) where {T} = ExactCopyInBasis{T}(T[], proto)
+KrylovKit.copies_on_push(::Type{<:ExactCopyInBasis}) = true
+Base.length(b::ExactCopyInBasis) = length(b.slots)
+Base.getindex(b::ExactCopyInBasis, i::Integer) = b.slots[i]
+function Base.setindex!(b::ExactCopyInBasis, v, i::Integer)
+    old = b.slots[i]
+    b.slots[i] = _cib_dup(v)
+    release!(old)
+    return b
+end
+Base.push!(b::ExactCopyInBasis{T}, v::T) where {T} = (push!(b.slots, _cib_dup(v)); b)
+function KrylovKit.basistransform!(b::ExactCopyInBasis, U::AbstractMatrix)
+    KrylovKit.basistransform!(OrthonormalBasis(b.slots), U)
+    return b
+end
+Base.pop!(b::ExactCopyInBasis) = pop!(b.slots)
+Base.empty!(b::ExactCopyInBasis) = (foreach(release!, b.slots); empty!(b.slots); b)
+function Base.resize!(b::ExactCopyInBasis, k::Int)
+    while length(b.slots) > k
+        release!(pop!(b.slots))
+    end
+    return b
+end
+function KrylovKit.truncate!(b::ExactCopyInBasis, k::Int)
+    while length(b.slots) > k
+        release!(pop!(b.slots))
+    end
+    return b
+end
+KrylovKit.release_basis!(b::ExactCopyInBasis) = (empty!(b); nothing)
+
+function _count_leaked(reg::Dict{Int}, inputs, outputs)
+    keep = Set{Int}()
+    _collect_generic_ids!(keep, inputs)
+    _collect_generic_ids!(keep, outputs)
+    return count(v -> !v.released && !(v.id in keep), values(reg))
+end
+
+@testset "KK-F1..F7 live-allocation release! accounting" begin
+    m, k = 16, 12
+    A_rect = [Float64(((i * 7 + j * 13) % 19) - 9) / 10.0 + (i == j ? 3.0 : 0.0) for i in 1:m, j in 1:k]
+    A_sym = [i == j ? Float64(2 * k + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:k, j in 1:k]
+    B_spd = [i == j ? Float64(k + 2 + (i % 3)) : 1.0 / Float64((i - j)^2 + 4) for i in 1:k, j in 1:k]
+    A_ns = [i == j ? Float64(i) : Float64(((i * 5 + j * 11) % 17) - 8) / Float64(10 * (abs(i - j) + 1)) for i in 1:k, j in 1:k]
+    b_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+    x_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:k]
+    y_raw = [Float64(((i * 7 + 5) % 13) - 6) / 5.0 for i in 1:k]
+
+    f_rect(v, ::Val{C}) where {C} = _cv_new((C ? A_rect' : A_rect) * _cv_check(v))
+    f_sym = v -> _cv_new(A_sym * _cv_check(v))
+    f_spd = v -> _cv_new(B_spd * _cv_check(v))
+    f_ns(v, ::Val{C}) where {C} = _cv_new((C ? A_ns' : A_ns) * _cv_check(v))
+
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # KK-F1: LSMR (normal, CopyInBasis, maxiter, early return, exception)
+        sol_ref, info_ref = lssolve(A_rect, b_raw, LSMR(; krylovdim = 5, maxiter = 40, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        for bspec in (OrthonormalBasisSpec(), ExactCopyInBasisSpec())
+            _cv_reset!()
+            b = _cv_new(copy(b_raw))
+            sol, info = lssolve(f_rect, b, LSMR(; krylovdim = 5, maxiter = 40, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = bspec))
+            @test info.converged == 1
+            @test sol.data == sol_ref
+            @test _assert_safety((b,), (sol, info.residual)) > 0
+            @test _count_leaked(_CV_REGISTRY, (b,), (sol, info.residual)) == 0
+        end
+
+        # LSMR early return (b == 0)
+        _cv_reset!()
+        b0 = _cv_new(zeros(m))
+        sol0, info0 = lssolve(f_rect, b0, LSMR(; krylovdim = 5, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test info0.converged == 1 && info0.numiter == 0
+        @test _assert_safety((b0,), (sol0, info0.residual)) == 2
+        @test _count_leaked(_CV_REGISTRY, (b0,), (sol0, info0.residual)) == 0
+
+        # LSMR exception mid-solve
+        _cv_reset!()
+        b_err = _cv_new(copy(b_raw))
+        cnt = Ref(0)
+        f_boom(v, ::Val{C}) where {C} = ((cnt[] += 1) == 6 && error("boom"); _cv_new((C ? A_rect' : A_rect) * _cv_check(v)))
+        @test_throws ErrorException lssolve(f_boom, b_err, LSMR(; krylovdim = 5, maxiter = 10, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test !b_err.released && all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test _count_leaked(_CV_REGISTRY, (b_err,), ()) == 0
+
+        # KK-F2: GKL initialize / expand! / initialize! with copies_on_push == true + svdsolve
+        _cv_reset!()
+        u0 = _cv_new(copy(b_raw))
+        iter_g = GKLIterator(f_rect, u0; basis = ExactCopyInBasisSpec(), maxdim = 6)
+        fact_g = initialize(iter_g)
+        @test !fact_g.U.proto.released && !fact_g.V.proto.released
+        @test _count_leaked(_CV_REGISTRY, (u0,), (fact_g.U.slots, fact_g.V.slots, fact_g.U.proto, fact_g.V.proto, fact_g.r)) == 0
+        expand!(iter_g, fact_g)
+        expand!(iter_g, fact_g)
+        @test _count_leaked(_CV_REGISTRY, (u0,), (fact_g.U.slots, fact_g.V.slots, fact_g.U.proto, fact_g.V.proto, fact_g.r)) == 0
+        initialize!(iter_g, fact_g)
+        @test _count_leaked(_CV_REGISTRY, (u0,), (fact_g.U.slots, fact_g.V.slots, fact_g.U.proto, fact_g.V.proto, fact_g.r)) == 0
+        KrylovKit._release_fact!(fact_g, (u0,))
+        @test !fact_g.U.proto.released && !fact_g.V.proto.released
+        @test _assert_safety((u0, fact_g.U.proto, fact_g.V.proto), ()) > 0
+        @test _count_leaked(_CV_REGISTRY, (u0,), (fact_g.U.proto, fact_g.V.proto)) == 0
+
+        _cv_reset!()
+        u0_ob = _cv_new(copy(b_raw))
+        _, lv_ob, rv_ob, inf_ob = svdsolve(f_rect, u0_ob, 2, :LR, GKL(; krylovdim = 6, maxiter = 25, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test inf_ob.converged >= 2
+        @test _assert_safety((u0_ob,), (lv_ob, rv_ob, inf_ob.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (u0_ob,), (lv_ob, rv_ob, inf_ob.residual)) == 0
+
+        _cv_reset!()
+        u0s = _cv_new(copy(b_raw))
+        S_cv, lv_cv, rv_cv, inf_cv = svdsolve(f_rect, u0s, 2, :LR, GKL(; krylovdim = 6, maxiter = 25, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = ExactCopyInBasisSpec()))
+        @test inf_cv.converged >= 2
+        @test _assert_safety((u0s,), (lv_cv, rv_cv, inf_cv.residual)) > 0
+        # Only U.proto and V.proto remain live (matching StridedBasis/Arnoldi/Lanczos contract).
+        @test _count_leaked(_CV_REGISTRY, (u0s,), (lv_cv, rv_cv, inf_cv.residual)) == 2
+
+        # KK-F3: rmul!(b, ::Householder) on OrthonormalBasis and StridedBasis
+        h_ref, _ = KrylovKit.householder([1.0, -2.0, 0.5, 3.0], 1:4, 1)
+        _cv_reset!()
+        ob = OrthonormalBasis([_cv_new(randn(k)) for _ in 1:4])
+        n_before = length(_CV_REGISTRY)
+        rmul!(ob, h_ref)
+        @test length(_CV_REGISTRY) == n_before + 1
+        @test _assert_safety(Tuple(ob.basis), ()) == 1
+        @test _count_leaked(_CV_REGISTRY, (ob.basis,), ()) == 0
+        release_basis!(ob)
+
+        empty!(_FCV_REGISTRY)
+        proto = _fcv_new(randn(k))
+        sb = allocate_basis(StridedBasisSpec(), proto, 4)
+        for _ in 1:4
+            push!(sb, _fcv_new(randn(k)))
+        end
+        n_fcv_before = length(_FCV_REGISTRY)
+        rel_fcv_before = count(v -> v.released, values(_FCV_REGISTRY))
+        rmul!(sb, h_ref)
+        @test length(_FCV_REGISTRY) == n_fcv_before + 1
+        @test count(v -> v.released, values(_FCV_REGISTRY)) == rel_fcv_before + 1
+        release_basis!(sb)
+        empty!(_FCV_REGISTRY)
+
+        # KK-F5: BlockLanczos (normal, rank-deflated, and ExactCopyInBasisSpec)
+        for (bspec, expected_proto) in ((OrthonormalBasisSpec(), 0), (ExactCopyInBasisSpec(), 1))
+            _cv_reset!()
+            bx = Block([_cv_new(copy(x_raw)), _cv_new(copy(y_raw)), _cv_new(2.0 .* x_raw .- 0.5 .* y_raw)])
+            vals_bl, vecs_bl, inf_bl = eigsolve(f_sym, bx, 2, :SR, BlockLanczos(; krylovdim = 7, maxiter = 20, tol = 1.0e-10, verbosity = SILENT_LEVEL, basis = bspec))
+            @test inf_bl.converged >= 2
+            @test _assert_safety(Tuple(bx.vec), (vecs_bl, inf_bl.residual)) > 0
+            @test _count_leaked(_CV_REGISTRY, (bx,), (vecs_bl, inf_bl.residual)) == expected_proto
+        end
+
+        # KK-F6: BiArnoldi early exit (L < krylovdim via eager=true)
+        _cv_reset!()
+        v0 = _cv_new(copy(x_raw))
+        w0 = _cv_new(copy(y_raw))
+        _, (rv_bi, lv_bi), (iv_bi, iw_bi) = bieigsolve(f_ns, v0, w0, 1, :LR, BiArnoldi(; krylovdim = k, maxiter = 5, tol = 1.0e-8, eager = true, verbosity = SILENT_LEVEL))
+        @test iv_bi.converged >= 1
+        @test _assert_safety((v0, w0), (rv_bi, lv_bi, iv_bi.residual, iw_bi.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (v0, w0), (rv_bi, lv_bi, iv_bi.residual, iw_bi.residual)) == 0
+
+        # KK-F7: GolubYe restarted solve (releases ax₀/bx₀, discarded Ritz vectors/residuals, av/bv/r)
+        _cv_reset!()
+        xg = _cv_new(copy(x_raw))
+        vals_gy, vecs_gy, inf_gy = geneigsolve((f_sym, f_spd), xg, 2, :SR, GolubYe(; krylovdim = 6, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL))
+        @test inf_gy.converged >= 2
+        @test _assert_safety((xg,), (vecs_gy, inf_gy.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (xg,), (vecs_gy, inf_gy.residual)) == 0
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        empty!(_FCV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
