@@ -423,6 +423,16 @@ end
         @test sol.data ≈ exp(-0.05 * A_sym) * x0_raw atol = 1.0e-6
         @test _assert_safety((x0,), (sol,)) > 0
 
+        # 10b. exponentiate fixed-point early return (0 iterations) releases w[2] and leaves no leaked zero u[2]
+        _cv_reset!()
+        x0 = _cv_new(copy(x0_raw))
+        f_zero = v -> _cv_new(zeros(m))
+        sol_fp, info_fp = exponentiate(f_zero, 1.0, x0, Arnoldi(; krylovdim = 5, maxiter = 5, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test info_fp.converged == 1 && info_fp.numiter == 0
+        @test sol_fp.data == x0_raw
+        @test _assert_safety((x0,), (sol_fp,)) == 1
+        @test _CV_NEXT_ID[] == 3
+
         _cv_reset!()
         x0 = _cv_new(copy(x0_raw))
         x1 = _cv_new(copy(x1_raw))
@@ -1102,6 +1112,31 @@ end
         @test !b.released && !x0.released
         @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
         @test count(v -> v.released, values(_CV_REGISTRY)) > 0
+
+        # 8. expintegrator/exponentiate restart loop with _apply_inplace! (and decline / fresh fallbacks)
+        A_sym_ip = (A_nsr + A_nsr') / 2
+        x1_raw = [Float64(((i * 5 + 7) % 13) - 6) / 4.0 for i in 1:m]
+        for (dec, fresh) in ((false, false), (true, false), (false, true))
+            _cv_reset!()
+            op_ei = InplaceCountingOp(A_sym_ip; decline = dec, return_fresh = fresh, poison_check = true)
+            x0 = _cv_new(copy(x0_raw))
+            x0_snap = copy(x0.data)
+            sol_ei, info_ei = exponentiate(op_ei, -0.5, x0, Lanczos(; krylovdim = 8, maxiter = 30, tol = 1.0e-7, verbosity = SILENT_LEVEL))
+            @test info_ei.converged == 1 && info_ei.numiter > 1
+            @test op_ei.inplace_calls[] >= info_ei.numiter - 1
+            @test x0.data == x0_snap
+            @test sol_ei.data ≈ exp(-0.5 * A_sym_ip) * x0_raw atol = 1.0e-6
+            @test _assert_safety((x0,), (sol_ei,)) > 0
+
+            _cv_reset!()
+            op_ei2 = InplaceCountingOp(A_nsr; decline = dec, return_fresh = fresh, poison_check = true)
+            x0 = _cv_new(copy(x0_raw))
+            x1 = _cv_new(copy(x1_raw))
+            sol_ei2, info_ei2 = expintegrator(op_ei2, -0.5, (x0, x1), Arnoldi(; krylovdim = 8, maxiter = 30, tol = 1.0e-7, verbosity = SILENT_LEVEL))
+            @test info_ei2.converged == 1 && info_ei2.numiter > 1
+            @test op_ei2.inplace_calls[] >= info_ei2.numiter - 1
+            @test _assert_safety((x0, x1), (sol_ei2,)) > 0
+        end
     finally
         _CV_TRACKING[] = false
         _cv_reset!()
