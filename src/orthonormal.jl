@@ -555,6 +555,7 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
     end
 
     use_pool = pool isa Vector && b isa OrthonormalBasis
+    copies = !use_pool && copies_on_push(typeof(b))
     b2 = if use_pool
         buf = Vector{T}(undef, n)
         @inbounds for j in 1:n
@@ -565,38 +566,64 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
         [zerovector(b[1]) for j in 1:n]
     end
     let b2 = b2
-        if is_threadsafe_basis(b) && get_num_threads() > 1 && n > 1
-            orig = use_pool ? copy(b2) : b2
-            @sync for J in splitrange(1:n, get_num_threads())
-                Threads.@spawn for j in $J
-                    b2[j] = scale!!(b2[j], b[1], U[1, j])
+        next_idx = 1
+        orig = b2
+        orig_released = true
+        try
+            if is_threadsafe_basis(b) && get_num_threads() > 1 && n > 1
+                orig = copy(b2)
+                orig_released = false
+                @sync for J in splitrange(1:n, get_num_threads())
+                    Threads.@spawn for j in $J
+                        b2[j] = scale!!(b2[j], b[1], U[1, j])
+                        for i in 2:m
+                            b2[j] = add!!(b2[j], b[i], U[i, j])
+                        end
+                    end
+                end
+                orig_released = true
+                for j in 1:n
+                    if b2[j] !== orig[j]
+                        use_pool ? _pool_release!(pool, orig[j], pool_cap) : release!(orig[j])
+                    end
+                end
+            else
+                for j in 1:n
+                    v = b2[j]
+                    v_new = scale!!(v, b[1], U[1, j])
+                    if v_new !== v
+                        b2[j] = v_new
+                        use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
+                    end
                     for i in 2:m
-                        b2[j] = add!!(b2[j], b[i], U[i, j])
+                        v_new = add!!(v_new, b[i], U[i, j])
+                    end
+                    b2[j] = v_new
+                end
+            end
+            for j in 1:n
+                if use_pool
+                    _replace_slot!(b, j, b2[j], pool, pool_cap)
+                else
+                    _replace_slot!(b, j, b2[j])
+                    if copies
+                        next_idx = j + 1
+                        release!(b2[j])
                     end
                 end
             end
-            if use_pool
-                for j in 1:n
-                    b2[j] !== orig[j] && _pool_release!(pool, orig[j], pool_cap)
+        catch
+            if copies
+                if !orig_released
+                    for j in 1:n
+                        b2[j] !== orig[j] && release!(orig[j])
+                    end
+                end
+                for j in next_idx:n
+                    release!(b2[j])
                 end
             end
-        else
-            for j in 1:n
-                v = b2[j]
-                v_new = scale!!(v, b[1], U[1, j])
-                use_pool && v_new !== v && _pool_release!(pool, v, pool_cap)
-                for i in 2:m
-                    v_new = add!!(v_new, b[i], U[i, j])
-                end
-                b2[j] = v_new
-            end
-        end
-        for j in 1:n
-            if use_pool
-                _replace_slot!(b, j, b2[j], pool, pool_cap)
-            else
-                _replace_slot!(b, j, b2[j])
-            end
+            rethrow()
         end
     end
     return b

@@ -1813,3 +1813,97 @@ end
         KrylovKit.set_num_threads(prev_nt)
     end
 end
+
+# Wrapper around `ExactCopyInBasis` that does NOT override `basistransform!` so it exercises
+# `_basistransform_generic!` with `copies_on_push == true` and optional throwing `setindex!`.
+mutable struct GenericCopyInBasis{T} <: Basis{T}
+    inner::ExactCopyInBasis{T}
+    throw_on::Int
+    threadsafe::Bool
+end
+KrylovKit.copies_on_push(::Type{<:GenericCopyInBasis}) = true
+KrylovKit.is_threadsafe_basis(b::GenericCopyInBasis) = b.threadsafe
+Base.length(b::GenericCopyInBasis) = length(b.inner)
+Base.getindex(b::GenericCopyInBasis, i::Integer) = b.inner[i]
+function Base.setindex!(b::GenericCopyInBasis, v, i::Integer)
+    i == b.throw_on && error("setindex! boom at $i")
+    b.inner[i] = v
+    return b
+end
+Base.push!(b::GenericCopyInBasis, v) = (push!(b.inner, v); b)
+Base.pop!(b::GenericCopyInBasis) = pop!(b.inner)
+Base.empty!(b::GenericCopyInBasis) = (empty!(b.inner); b)
+Base.resize!(b::GenericCopyInBasis, k::Int) = (resize!(b.inner, k); b)
+KrylovKit.release_basis!(b::GenericCopyInBasis) = (release_basis!(b.inner); nothing)
+
+@testset "G3-LO-05: _basistransform_generic! releases buffers for copies_on_push" begin
+    prev_nt = KrylovKit.get_num_threads()
+    _CV_TRACKING[] = true
+    try
+        m, n = 4, 3
+        U = [
+            0.5  -0.5   0.5;
+            0.5   0.5  -0.5;
+            0.5   0.5   0.5;
+            0.5  -0.5  -0.5
+        ]
+        vecs_raw = [Float64[i == j ? 1.0 : 0.1 * j for i in 1:m] for j in 1:m]
+
+        for nt in (1, min(4, Threads.nthreads())), ts in (false, true)
+            KrylovKit.set_num_threads(nt)
+            # 1. Normal return (CountingVec) — 0 leaked, exact numerics
+            _cv_reset!()
+            proto = _cv_new(zeros(m))
+            eb = allocate_basis(ExactCopyInBasisSpec(), proto, m)
+            gb = GenericCopyInBasis(eb, 0, ts)
+            inputs = [_cv_new(copy(v)) for v in vecs_raw]
+            foreach(v -> push!(gb, v), inputs)
+            KrylovKit.basistransform!(gb, U)
+            for j in 1:n
+                expected = sum(U[i, j] .* vecs_raw[i] for i in 1:m)
+                @test gb[j].data ≈ expected
+            end
+            KrylovKit.release_basis!(gb)
+            release!(proto)
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+            @test _count_leaked(_CV_REGISTRY, inputs, ()) == 0
+
+            # 2. Throwing setindex! — untransferred b2 entries released, 0 leaked
+            _cv_reset!()
+            proto2 = _cv_new(zeros(m))
+            eb2 = allocate_basis(ExactCopyInBasisSpec(), proto2, m)
+            gb2 = GenericCopyInBasis(eb2, 2, ts)
+            inputs2 = [_cv_new(copy(v)) for v in vecs_raw]
+            foreach(v -> push!(gb2, v), inputs2)
+            @test_throws ErrorException KrylovKit.basistransform!(gb2, U)
+            KrylovKit.release_basis!(gb2)
+            release!(proto2)
+            @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+            @test _count_leaked(_CV_REGISTRY, inputs2, ()) == 0
+
+            # 3. Out-of-place scale!! (v_new !== v) — initial zerovector buffers released
+            empty!(_CSV_REGISTRY)
+            proto3 = _csv_new(zeros(m))
+            eb3 = allocate_basis(ExactCopyInBasisSpec(), proto3, m)
+            gb3 = GenericCopyInBasis(eb3, 0, ts)
+            inputs3 = [_csv_new(copy(v)) for v in vecs_raw]
+            foreach(v -> push!(gb3, v), inputs3)
+            pre_ids = Set(keys(_CSV_REGISTRY))
+            KrylovKit.basistransform!(gb3, U)
+            KrylovKit.release_basis!(gb3)
+            release!(proto3)
+            @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+            # The `n` initial zerovector buffers (first `n` IDs allocated inside
+            # `_basistransform_generic!`) must all be released even when `!use_pool`.
+            new_ids = sort!(filter(id -> !(id in pre_ids), collect(keys(_CSV_REGISTRY))))
+            @test length(new_ids) >= n
+            @test all(id -> _CSV_REGISTRY[id].released, new_ids[1:n])
+            empty!(_CSV_REGISTRY)
+        end
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        empty!(_CSV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
