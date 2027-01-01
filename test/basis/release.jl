@@ -15,17 +15,20 @@ mutable struct CountingVec{T <: Number}
     release_count::Int
 end
 
+const _CV_LOCK = ReentrantLock()
 const _CV_NEXT_ID = Ref(0)
 const _CV_REGISTRY = Dict{Int, CountingVec}()
 const _CV_TRACKING = Ref(false)
 
 function _cv_new(data::Vector{T}) where {T <: Number}
-    id = (_CV_NEXT_ID[] += 1)
-    v = CountingVec{T}(id, data, false, 0)
-    if _CV_TRACKING[]
-        _CV_REGISTRY[id] = v
+    return @lock _CV_LOCK begin
+        id = (_CV_NEXT_ID[] += 1)
+        v = CountingVec{T}(id, data, false, 0)
+        if _CV_TRACKING[]
+            _CV_REGISTRY[id] = v
+        end
+        v
     end
-    return v
 end
 
 function _cv_check(v::CountingVec)
@@ -36,8 +39,10 @@ function _cv_check(v::CountingVec)
 end
 
 function _cv_reset!()
-    empty!(_CV_REGISTRY)
-    _CV_NEXT_ID[] = 0
+    @lock _CV_LOCK begin
+        empty!(_CV_REGISTRY)
+        _CV_NEXT_ID[] = 0
+    end
     return nothing
 end
 
@@ -140,10 +145,12 @@ mutable struct CountingOutOfPlaceVec{T <: Number}
 end
 const _CSV_REGISTRY = Dict{Int, CountingOutOfPlaceVec}()
 function _csv_new(data::Vector{T}) where {T <: Number}
-    id = (_CV_NEXT_ID[] += 1)
-    v = CountingOutOfPlaceVec{T}(id, data, false, 0)
-    _CV_TRACKING[] && (_CSV_REGISTRY[id] = v)
-    return v
+    return @lock _CV_LOCK begin
+        id = (_CV_NEXT_ID[] += 1)
+        v = CountingOutOfPlaceVec{T}(id, data, false, 0)
+        _CV_TRACKING[] && (_CSV_REGISTRY[id] = v)
+        v
+    end
 end
 _csv_check(v::CountingOutOfPlaceVec) = v.released ? error("Use-after-release on CountingOutOfPlaceVec(id=$(v.id))") : v.data
 function KrylovKit.release!(v::CountingOutOfPlaceVec)
@@ -174,10 +181,12 @@ mutable struct FlatCountingVec{T <: Number}
 end
 const _FCV_REGISTRY = Dict{Int, FlatCountingVec}()
 function _fcv_new(data::Vector{T}) where {T <: Number}
-    id = (_CV_NEXT_ID[] += 1)
-    v = FlatCountingVec{T}(id, data, false, 0)
-    _CV_TRACKING[] && (_FCV_REGISTRY[id] = v)
-    return v
+    return @lock _CV_LOCK begin
+        id = (_CV_NEXT_ID[] += 1)
+        v = FlatCountingVec{T}(id, data, false, 0)
+        _CV_TRACKING[] && (_FCV_REGISTRY[id] = v)
+        v
+    end
 end
 _fcv_check(v::FlatCountingVec) = v.released ? error("Use-after-release on FlatCountingVec(id=$(v.id))") : v.data
 function KrylovKit.release!(v::FlatCountingVec)
@@ -548,10 +557,12 @@ mutable struct ReleasingCountingVec{T <: Number}
 end
 const _RCV_REGISTRY = Dict{Int, ReleasingCountingVec}()
 function _rcv_new(data::Vector{T}) where {T <: Number}
-    id = (_CV_NEXT_ID[] += 1)
-    v = ReleasingCountingVec{T}(id, data, false, 0)
-    _CV_TRACKING[] && (_RCV_REGISTRY[id] = v)
-    return v
+    return @lock _CV_LOCK begin
+        id = (_CV_NEXT_ID[] += 1)
+        v = ReleasingCountingVec{T}(id, data, false, 0)
+        _CV_TRACKING[] && (_RCV_REGISTRY[id] = v)
+        v
+    end
 end
 _rcv_check(v::ReleasingCountingVec) = v.released ? error("Use-after-release on ReleasingCountingVec(id=$(v.id))") : v.data
 function KrylovKit.release!(v::ReleasingCountingVec)
@@ -1882,28 +1893,30 @@ KrylovKit.release_basis!(b::GenericCopyInBasis) = (release_basis!(b.inner); noth
             @test _count_leaked(_CV_REGISTRY, inputs2, ()) == 0
 
             # 3. Out-of-place scale!! (v_new !== v) — initial zerovector buffers released
-            empty!(_CSV_REGISTRY)
+            @lock _CV_LOCK empty!(_CSV_REGISTRY)
             proto3 = _csv_new(zeros(m))
             eb3 = allocate_basis(ExactCopyInBasisSpec(), proto3, m)
             gb3 = GenericCopyInBasis(eb3, 0, ts)
             inputs3 = [_csv_new(copy(v)) for v in vecs_raw]
             foreach(v -> push!(gb3, v), inputs3)
-            pre_ids = Set(keys(_CSV_REGISTRY))
+            pre_ids = @lock _CV_LOCK Set(keys(_CSV_REGISTRY))
             KrylovKit.basistransform!(gb3, U)
             KrylovKit.release_basis!(gb3)
             release!(proto3)
-            @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
-            # The `n` initial zerovector buffers (first `n` IDs allocated inside
-            # `_basistransform_generic!`) must all be released even when `!use_pool`.
-            new_ids = sort!(filter(id -> !(id in pre_ids), collect(keys(_CSV_REGISTRY))))
-            @test length(new_ids) >= n
-            @test all(id -> _CSV_REGISTRY[id].released, new_ids[1:n])
-            empty!(_CSV_REGISTRY)
+            @lock _CV_LOCK begin
+                @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+                # The `n` initial zerovector buffers (first `n` IDs allocated inside
+                # `_basistransform_generic!`) must all be released even when `!use_pool`.
+                new_ids = sort!(filter(id -> !(id in pre_ids), collect(keys(_CSV_REGISTRY))))
+                @test length(new_ids) >= n
+                @test all(id -> _CSV_REGISTRY[id].released, new_ids[1:n])
+                empty!(_CSV_REGISTRY)
+            end
         end
     finally
         _CV_TRACKING[] = false
         _cv_reset!()
-        empty!(_CSV_REGISTRY)
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
         KrylovKit.set_num_threads(prev_nt)
     end
 end

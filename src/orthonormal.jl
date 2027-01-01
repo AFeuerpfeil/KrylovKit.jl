@@ -591,7 +591,8 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
                 for j in 1:n
                     v = b2[j]
                     v_new = scale!!(v, b[1], U[1, j])
-                    if v_new !== v
+                    v_released = v_new !== v
+                    if v_released
                         b2[j] = v_new
                         use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
                     end
@@ -599,6 +600,9 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
                         v_new = add!!(v_new, b[i], U[i, j])
                     end
                     b2[j] = v_new
+                    if !v_released && v_new !== v
+                        use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
+                    end
                 end
             end
             for j in 1:n
