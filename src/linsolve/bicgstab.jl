@@ -83,8 +83,10 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             # Replace approximate residual with the actual residual.
             s_tmp = scale(b, one(T))
             Axh = apply(operator, xhalf, α₀, α₁)
-            s_tmp = add!!(s_tmp, Axh, -1)
-            _release_if_unaliased!(Axh, (s_tmp, xhalf, b, x₀))
+            s_tmp_old = s_tmp
+            s_tmp = add!!(s_tmp_old, Axh, -1)
+            _release_if_unaliased!(s_tmp_old, (s_tmp, Axh, x, r, b, x₀, r_shadow, p, v, s, xhalf, t))
+            _release_if_unaliased!(Axh, (s_tmp, x, r, b, x₀, r_shadow, p, v, s, xhalf, t))
             numops += 1
 
             normr_act = norm(s_tmp)
@@ -98,7 +100,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
                 ret_r = s_tmp
                 return (xhalf, ConvergenceInfo(1, s_tmp, normr_act, numiter, numops))
             end
-            release!(s)
+            _release_if_unaliased!(s, (s_tmp, x, r, b, x₀, r_shadow, p, v, xhalf, t))
             s = s_tmp
         end
 
@@ -178,8 +180,10 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
                 # Compute non-approximate residual.
                 s_tmp = scale(b, one(T))
                 Axh = apply(operator, xhalf, α₀, α₁)
-                s_tmp = add!!(s_tmp, Axh, -1)
-                _release_if_unaliased!(Axh, (s_tmp, xhalf, b, x₀))
+                s_tmp_old = s_tmp
+                s_tmp = add!!(s_tmp_old, Axh, -1)
+                _release_if_unaliased!(s_tmp_old, (s_tmp, Axh, x, r, b, x₀, r_shadow, p, v, s, xhalf, t))
+                _release_if_unaliased!(Axh, (s_tmp, x, r, b, x₀, r_shadow, p, v, s, xhalf, t))
                 numops += 1
 
                 normr_act = norm(s_tmp)
@@ -193,7 +197,7 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
                     ret_r = s_tmp
                     return (xhalf, ConvergenceInfo(1, s_tmp, normr_act, numiter, numops))
                 end
-                release!(s)
+                _release_if_unaliased!(s, (s_tmp, x, r, b, x₀, r_shadow, p, v, xhalf, t))
                 s = s_tmp
             end
             if alg.verbosity >= EACHITERATION_LEVEL
