@@ -324,7 +324,7 @@ function _rmul_givens_chain!(b::OrthonormalBasis, gs, k::Int, pool, pool_cap::In
         if tmp !== nothing && tmp !== q1 && tmp !== q2
             t_in = scale!!(tmp, q1, VectorInterface.One())
             q1′ = add!!(t_in, q2, -conj(G.s), G.c)
-            if t_in !== tmp
+            if t_in !== tmp && q1′ !== tmp
                 _pool_release!(pool, tmp, pool_cap)
             end
             if q1′ !== t_in

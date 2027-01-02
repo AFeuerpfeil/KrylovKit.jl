@@ -387,8 +387,10 @@ function _bischursolve_loop!(
             end
             if L < krylovdim
                 rV_old, rW_old = residual(fact)
-                _release_if_unaliased!(rV, (rV_old, v₀, w₀))
-                _release_if_unaliased!(rW, (rW_old, rV, v₀, w₀))
+                _basis_contains_ref(V, rV) || _basis_contains_ref(W, rV) ||
+                    _release_if_unaliased!(rV, (rV_old, rW_old, v₀, w₀))
+                _basis_contains_ref(W, rW) || _basis_contains_ref(V, rW) ||
+                    _release_if_unaliased!(rW, (rV_old, rW_old, rV, v₀, w₀))
             end
         end
 
