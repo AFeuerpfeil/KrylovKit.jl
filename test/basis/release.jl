@@ -2103,3 +2103,202 @@ KrylovKit.release_basis!(b::ExactCopyInNoProtoBasis) = (empty!(b); nothing)
         KrylovKit.set_num_threads(prev_nt)
     end
 end
+
+@testset "G6: GolubYe CGS/av guards, BiCGStab half-step, BiArnoldi restart, expintegrator OOP" begin
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # 1. GolubYe CGS2 / CGSIR StridedBasis parity & scratch reuse
+        ms = 32
+        A_gy = [i == j ? Float64(2 * ms + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:ms, j in 1:ms]
+        B_gy = [i == j ? Float64(ms + 2 + (i % 3)) : 1.0 / Float64((i - j)^2 + 4) for i in 1:ms, j in 1:ms]
+        x_gy = [sin(0.2 * i) for i in 1:ms]
+        for orth in (ClassicalGramSchmidt2(), ClassicalGramSchmidtIR(0.75))
+            vals_s, _, inf_s = geneigsolve((A_gy, B_gy), x_gy, 2, :SR, GolubYe(; krylovdim = 8, maxiter = 30, tol = 1.0e-10, orth = orth, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+            vals_o, _, inf_o = geneigsolve((A_gy, B_gy), x_gy, 2, :SR, GolubYe(; krylovdim = 8, maxiter = 30, tol = 1.0e-10, orth = orth, verbosity = SILENT_LEVEL, basis = OrthonormalBasisSpec()))
+            @test inf_s.converged >= 2 && inf_o.converged >= 2
+            @test vals_s[1:2] ≈ vals_o[1:2] atol = 1.0e-8
+        end
+        # Direct CGS2 recurrence on StridedBasis reuses hbuf (no extra Vector{Float64} alloc vs MGS2)
+        sb_gy = allocate_basis(StridedBasisSpec(), zeros(Float64, ms), 16)
+        for j in 1:8
+            push!(sb_gy, [i == j ? 1.0 : 0.0 for i in 1:ms])
+        end
+        f_gy_pair = (v -> v, v -> v)
+        KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt2())
+        b_cgs2 = @allocated KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt2())
+        KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt())
+        b_cgs1 = @allocated KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt())
+        @test b_cgs2 == b_cgs1
+
+        # 2. BiCGStab half-step s_tmp OOP reallocation + aliased Axh/s guards
+        #    Test both iter 1 (lines 84-101) and loop iter >= 2 (lines 179-196)
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        A_1 = [2.0 0.0; 0.0 2.0]
+        b_h1 = _csv_new([2.0, 2.0])
+        x0_h1 = _csv_new([0.0, 0.0])
+        h1_calls = Ref(0)
+        f_h1 = v -> begin
+            h1_calls[] += 1
+            # Call 1: init y0; Call 2: v = A*p (gives s = 0, triggers half-step check!);
+            # Call 3: Axh returns perturbed value so normr_act >= tol and line 101 runs
+            out = A_1 * _csv_check(v)
+            h1_calls[] == 3 && (out[1] += 1.0e-3)
+            _csv_new(out)
+        end
+        sol_h1, inf_h1 = linsolve(f_h1, b_h1, x0_h1, BiCGStab(; maxiter = 10, tol = 1.0e-6, verbosity = SILENT_LEVEL))
+        @test inf_h1.converged == 1
+        @test _assert_reg_safety(_CSV_REGISTRY, (b_h1, x0_h1), (sol_h1, inf_h1.residual)) > 0
+        # Verify half-step `s_tmp_old` (id after b_h1,x0_h1,y0,r,x,r_shadow,p,v,s,xhalf) was released.
+        # Full-loop OOP `scale!!`/`add!!` leaks are outside G6 scope (only half-step `s_tmp` was fixed).
+        @test any(w -> w.released, values(_CSV_REGISTRY))
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # In-place CountingVec half-step where Axh aliases input xhalf (must not release xhalf)
+        _cv_reset!()
+        b_ha = _cv_new([2.0, 2.0])
+        x0_ha = _cv_new([0.0, 0.0])
+        ha_calls = Ref(0)
+        f_ha = v -> begin
+            ha_calls[] += 1
+            if ha_calls[] == 3
+                return v # aliases xhalf at half-step residual check
+            end
+            _cv_new(A_1 * _cv_check(v))
+        end
+        sol_ha, inf_ha = linsolve(f_ha, b_ha, x0_ha, BiCGStab(; maxiter = 10, tol = 1.0e-6, verbosity = SILENT_LEVEL))
+        @test !b_ha.released && !x0_ha.released && !sol_ha.released && !inf_ha.residual.released
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+
+        # Loop half-step (numiter >= 2): force norm(s) < tol on iter 2 via perturbed v, then non-converged normr_act
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        A_2 = [3.0 0.5 0.0; 0.2 4.0 0.1; 0.0 0.3 5.0]
+        b_h2 = _csv_new([1.0, 2.0, 3.0])
+        x0_h2 = _csv_new(zeros(3))
+        h2_calls = Ref(0)
+        f_h2 = v -> begin
+            h2_calls[] += 1
+            out = A_2 * _csv_check(v)
+            if h2_calls[] == 5 # iter 2 Axh check: force false convergence retry
+                out .+= 1.0e-2
+            end
+            _csv_new(out)
+        end
+        sol_h2, inf_h2 = linsolve(f_h2, b_h2, x0_h2, BiCGStab(; maxiter = 15, tol = 1.0e-6, verbosity = SILENT_LEVEL))
+        @test _assert_reg_safety(_CSV_REGISTRY, (b_h2, x0_h2), (sol_h2, inf_h2.residual)) > 0
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # 3. bieigsolve with copy-in basis forcing restarts (in-place & OOP reallocating scale!!)
+        m_b = 12
+        A_bi = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m_b, j in 1:m_b]
+        v0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m_b]
+        w0_raw = [Float64(((i * 11 + 10) % 17) - 8) / 5.0 for i in 1:m_b]
+        vals_bi_ref, _, (iv_ref, _) = bieigsolve(A_bi, v0_raw, w0_raw, 2, :LR, BiArnoldi(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL))
+        @test iv_ref.converged >= 2 && iv_ref.numiter > 1
+
+        _cv_reset!()
+        vb_cv = _cv_new(copy(v0_raw))
+        wb_cv = _cv_new(copy(w0_raw))
+        f_bi_cv = (v, ::Val{C}) where {C} = _cv_new((C ? A_bi' : A_bi) * _cv_check(v))
+        vals_bcv, (rv_bcv, lv_bcv), (iv_bcv, iw_bcv) = bieigsolve(f_bi_cv, vb_cv, wb_cv, 2, :LR, BiArnoldi(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = ExactCopyInNoProtoBasisSpec()))
+        @test iv_bcv.converged >= 2 && iv_bcv.numiter > 1
+        @test vals_bcv ≈ vals_bi_ref atol = 1.0e-7
+        @test _assert_safety((vb_cv, wb_cv), (rv_bcv, lv_bcv, iv_bcv.residual, iw_bcv.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (vb_cv, wb_cv), (rv_bcv, lv_bcv, iv_bcv.residual, iw_bcv.residual)) == 0
+
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        vb_csv = _csv_new(copy(v0_raw))
+        wb_csv = _csv_new(copy(w0_raw))
+        f_bi_csv = (v, ::Val{C}) where {C} = _csv_new((C ? A_bi' : A_bi) * _csv_check(v))
+        vals_bcsv, (rv_bcsv, lv_bcsv), (iv_bcsv, iw_bcsv) = bieigsolve(f_bi_csv, vb_csv, wb_csv, 2, :LR, BiArnoldi(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = ExactCopyInNoProtoBasisSpec()))
+        @test iv_bcsv.converged >= 2 && iv_bcsv.numiter > 1
+        @test vals_bcsv ≈ vals_bi_ref atol = 1.0e-7
+        @test _assert_reg_safety(_CSV_REGISTRY, (vb_csv, wb_csv), (rv_bcsv, lv_bcsv, iv_bcsv.residual, iw_bcsv.residual)) > 0
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # StridedBasis + PoisonVec bieigsolve with restarts (real aliasing column-view StridedBasis)
+        _PMAT_POISONED[] = 0
+        fp_bi = (v, ::Val{C}) where {C} = PoisonVec{eltype(v.data)}((C ? A_bi' : A_bi) * Vector(v.data))
+        vals_bf, (rv_bf, lv_bf), (iv_bf, iw_bf) = bieigsolve(
+            fp_bi, PoisonVec{Float64}(copy(v0_raw)), PoisonVec{Float64}(copy(w0_raw)), 2, :LR,
+            BiArnoldi(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()),
+        )
+        @test iv_bf.converged >= 2 && iv_bf.numiter > 1
+        @test _PMAT_POISONED[] >= 2
+        @test vals_bf ≈ vals_bi_ref atol = 1.0e-7
+        _check_no_nan((rv_bf, lv_bf, iv_bf.residual, iw_bf.residual))
+
+        # 4. GolubYe post-project `av` aliasing an existing `BV` entry on numiter > 1
+        #    (krylovdim=3: calls 1=init, 2-3=expand, 4=process winner whose bv becomes BV[1] on restart,
+        #     5-6=expand iter 2, 7=post-project genapply inside `if numiter > 1`).
+        #    Keep `A_g` tiny relative to `B_g` so in-place `add!!(av, bv, -ρ)` preserves SPD `HB`.
+        _cv_reset!()
+        m_g = 8
+        A_g = [i == j ? 1.0e-3 * Float64(10 + i) : 1.0e-4 * Float64(i + j) / Float64(m_g) for i in 1:m_g, j in 1:m_g]
+        B_g = [i == j ? Float64(5 + (i % 3)) : 0.1 / Float64(abs(i - j) + 1) for i in 1:m_g, j in 1:m_g]
+        saved_bv = Ref{Any}(nothing)
+        ga_calls = Ref(0)
+        gb_calls = Ref(0)
+        bv_live_after_post = Ref(false)
+        fA_alias = v -> begin
+            ga_calls[] += 1
+            if ga_calls[] == 7 && saved_bv[] !== nothing
+                return saved_bv[] # aliases live BV[1] at post-project step on numiter == 2
+            end
+            if ga_calls[] == 8 && saved_bv[] !== nothing
+                bv_live_after_post[] = !saved_bv[].released
+            end
+            _cv_new(A_g * _cv_check(v))
+        end
+        fB_alias = v -> begin
+            gb_calls[] += 1
+            out = _cv_new(B_g * _cv_check(v))
+            gb_calls[] == 4 && (saved_bv[] = out)
+            out
+        end
+        xg_al = _cv_new([Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m_g])
+        _, vecs_al, inf_al = geneigsolve((fA_alias, fB_alias), xg_al, 1, :SR, GolubYe(; krylovdim = 3, maxiter = 3, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test ga_calls[] >= 8
+        @test bv_live_after_post[]
+        @test !xg_al.released
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test _assert_safety((xg_al,), (vecs_al, inf_al.residual)) > 0
+
+        # 5. Inhomogeneous expintegrator (p >= 2) with out-of-place add!!/unproject!!
+        m_e = 10
+        A_e = [i == j ? Float64(-i) : 0.1 / Float64(abs(i - j) + 1) for i in 1:m_e, j in 1:m_e]
+        u0_e = [sin(0.3 * i) for i in 1:m_e]
+        u1_e = [cos(0.4 * i) for i in 1:m_e]
+        u2_e = [sin(0.5 * i) + 0.1 for i in 1:m_e]
+        sol_ei_ref, inf_ei_ref = expintegrator(A_e, 0.25, (u0_e, u1_e, u2_e), Arnoldi(; krylovdim = 4, maxiter = 30, tol = 1.0e-8, verbosity = SILENT_LEVEL))
+        @test inf_ei_ref.converged == 1
+
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        c0 = _csv_new(copy(u0_e))
+        c1 = _csv_new(copy(u1_e))
+        c2 = _csv_new(copy(u2_e))
+        pre_ei = @lock _CV_LOCK Set(keys(_CSV_REGISTRY))
+        sol_ei_csv, inf_ei_csv = expintegrator(v -> _csv_new(A_e * _csv_check(v)), 0.25, (c0, c1, c2), Arnoldi(; krylovdim = 4, maxiter = 30, tol = 1.0e-8, verbosity = SILENT_LEVEL))
+        @test inf_ei_csv.converged == 1
+        @test sol_ei_csv.data ≈ sol_ei_ref atol = 1.0e-7
+        @test _assert_reg_safety(_CSV_REGISTRY, (c0, c1, c2), (sol_ei_csv,)) > 0
+        # Verify the initial w_prev/w_old buffers overwritten by add!! in expintegrator are released:
+        # id[1]=Au₀ (-> w[2]), id[2]=w₀, id[3]=w[2] after l=0, id[5]=apply(A, w[2]) (-> w[3])
+        @lock _CV_LOCK begin
+            new_ei = sort!(filter(id -> !(id in pre_ei), collect(keys(_CSV_REGISTRY))))
+            @test length(new_ei) >= 6
+            @test _CSV_REGISTRY[new_ei[1]].released
+            @test _CSV_REGISTRY[new_ei[2]].released
+            @test _CSV_REGISTRY[new_ei[3]].released
+            @test _CSV_REGISTRY[new_ei[5]].released
+            empty!(_CSV_REGISTRY)
+        end
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        @lock _CV_LOCK empty!(_FCV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
