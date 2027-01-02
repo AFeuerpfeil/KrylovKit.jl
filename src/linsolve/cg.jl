@@ -91,16 +91,22 @@ function linsolve(operator, b, x₀, alg::CG, a₀::Real = 0, a₁::Real = 1; al
             end
             normr = norm(r)
             if normr < tol # recompute to account for buildup of floating point errors
-                r = scale!!(r, b, 1)
+                r_old = r
+                r = scale!!(r_old, b, 1)
+                _release_if_unaliased!(r_old, (r, x, b, x₀, p, q))
                 if inplace_op && q !== nothing && !_contains_id(q, (p, r, x, b, x₀))
                     q_new = _apply_shift_reuse(q, operator, x, α₀, α₁)
                     q_new !== q && release!(q)
                     q = q_new
-                    r = add!!(r, q, -1)
+                    r_old = r
+                    r = add!!(r_old, q, -1)
+                    _release_if_unaliased!(r_old, (r, x, b, x₀, p, q))
                 else
                     Ax = apply(operator, x, α₀, α₁)
-                    r = add!!(r, Ax, -1)
-                    _release_if_unaliased!(Ax, (r, x, b, x₀, p))
+                    r_old = r
+                    r = add!!(r_old, Ax, -1)
+                    _release_if_unaliased!(r_old, (r, Ax, x, b, x₀, p, q))
+                    _release_if_unaliased!(Ax, (r, x, b, x₀, p, q))
                 end
                 normr = norm(r)
                 ρ = normr^2

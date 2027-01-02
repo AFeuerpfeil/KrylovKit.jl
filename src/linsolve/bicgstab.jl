@@ -118,10 +118,14 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
         normr = norm(r)
         if normr < tol
             # Replace approximate residual with the actual residual.
-            r = scale!!(r, b, 1)
+            r_old = r
+            r = scale!!(r_old, b, 1)
+            _release_if_unaliased!(r_old, (r, x, b, x₀, r_shadow, p, v, s, xhalf, t))
             Ax = apply(operator, x, α₀, α₁)
-            r = add!!(r, Ax, -1)
-            _release_if_unaliased!(Ax, (r, x, b, x₀))
+            r_old = r
+            r = add!!(r_old, Ax, -1)
+            _release_if_unaliased!(r_old, (r, Ax, x, b, x₀, r_shadow, p, v, s, xhalf, t))
+            _release_if_unaliased!(Ax, (r, x, b, x₀, r_shadow, p, v, s, xhalf, t))
             numops += 1
 
             normr_act = norm(r)
@@ -218,10 +222,14 @@ function linsolve(operator, b, x₀, alg::BiCGStab, a₀::Number = 0, a₁::Numb
             normr = norm(r)
             if normr < tol
                 # Replace approximate residual with the actual residual.
-                r = scale!!(r, b, 1)
+                r_old = r
+                r = scale!!(r_old, b, 1)
+                _release_if_unaliased!(r_old, (r, x, b, x₀, r_shadow, p, v, s, xhalf, t))
                 Ax = apply(operator, x, α₀, α₁)
-                r = add!!(r, Ax, -1)
-                _release_if_unaliased!(Ax, (r, x, b, x₀))
+                r_old = r
+                r = add!!(r_old, Ax, -1)
+                _release_if_unaliased!(r_old, (r, Ax, x, b, x₀, r_shadow, p, v, s, xhalf, t))
+                _release_if_unaliased!(Ax, (r, x, b, x₀, r_shadow, p, v, s, xhalf, t))
                 numops += 1
 
                 normr_act = norm(r)

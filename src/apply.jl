@@ -68,7 +68,9 @@ end
 function apply(operator, x, α₀, α₁)
     y = apply(operator, x)
     if α₀ != zero(α₀) || α₁ != one(α₁)
-        y = add!!(y, x, α₀, α₁)
+        y_new = add!!(y, x, α₀, α₁)
+        _release_if_unaliased!(y, (y_new, x))
+        y = y_new
     end
 
     return y
