@@ -139,20 +139,21 @@ end
     return nothing
 end
 
-@inline function _release_fact_keep_w!(state, keeps::Tuple, w::AbstractVector, max_w::Int)
+@inline function _release_fact_and_w!(state, keeps::Tuple, w::AbstractVector, max_w::Int)
     bases = _fact_bases(state)
     old_r = _fact_residual(state)
+    @inbounds for j in 2:max_w
+        isassigned(w, j) || continue
+        wj = w[j]
+        if wj !== old_r && !_contains_id(wj, keeps) && !_vec_contains_ref_range(w, j - 1, wj) &&
+                !_any_basis_contains_ref(bases, wj)
+            release!(wj)
+        end
+    end
     r_aliased = _any_basis_contains_ref(bases, old_r)
     _release_bases!(bases)
     if !r_aliased && !_contains_id(old_r, keeps)
-        keep_r = false
-        @inbounds for j in 2:max_w
-            if isassigned(w, j) && w[j] === old_r
-                keep_r = true
-                break
-            end
-        end
-        keep_r || release!(old_r)
+        release!(old_r)
     end
     return nothing
 end
@@ -249,17 +250,9 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
         _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
     finally
         # Note: `w[2:p+1]` are assigned before entering `try`; guard with `isassigned`
-        # defensively in case of partial initialization and deduplicate aliases so each
-        # vector is released at most once. Fast-path `p == 1` and avoid allocating a
-        # `Vector` + runtime-typed `Tuple`.
-        _release_fact_keep_w!(fact, (w[1], u...), w, p + 1)
-        for j in 2:(p + 1)
-            isassigned(w, j) || continue
-            wj = w[j]
-            if wj !== w[1] && !_contains_id(wj, u) && !_vec_contains_ref_range(w, j - 1, wj)
-                release!(wj)
-            end
-        end
+        # defensively in case of partial initialization and deduplicate aliases against
+        # `keeps`, `w`, `basis(fact)`, and `residual(fact)` without allocating.
+        _release_fact_and_w!(fact, (w[1], u...), w, p + 1)
     end
 end
 
