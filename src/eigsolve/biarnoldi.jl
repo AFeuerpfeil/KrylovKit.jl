@@ -141,8 +141,10 @@ function bieigsolve(f, v₀, w₀, howmany::Int, which::Selector, alg::BiArnoldi
     return try
         _bieigsolve_extract(S, T, Q, Z, V, W, rV, rW, h, k, M, howmany, converged, numiter, numops, alg)
     finally
-        _release_if_unaliased!(rV, (v₀, w₀))
-        _release_if_unaliased!(rW, (v₀, w₀))
+        _basis_contains_ref(V, rV) || _basis_contains_ref(W, rV) ||
+            _release_if_unaliased!(rV, (v₀, w₀))
+        _basis_contains_ref(W, rW) || _basis_contains_ref(V, rW) ||
+            _release_if_unaliased!(rW, (v₀, w₀, rV))
         release_basis!(V)
         release_basis!(W)
     end
@@ -449,8 +451,18 @@ function _bischursolve_loop!(
             # normalize the new residuals and absorb norm in h and k
             βrV = norm(rV)
             βrW = norm(rW)
-            rV = scale!!(rV, 1 / βrV) # v̂ₖ₊₁
-            rW = scale!!(rW, 1 / βrW) # ŵₖ₊₁
+            rV_raw = rV
+            rV = scale!!(rV_raw, 1 / βrV) # v̂ₖ₊₁
+            if rV_raw !== rV && rV_raw !== fact.VH.r &&
+                    !_basis_contains_ref(V, rV_raw) && !_basis_contains_ref(W, rV_raw)
+                _release_if_unaliased!(rV_raw, (rV, rW, fact.WK.r, v₀, w₀))
+            end
+            rW_raw = rW
+            rW = scale!!(rW_raw, 1 / βrW) # ŵₖ₊₁
+            if rW_raw !== rW && rW_raw !== fact.WK.r &&
+                    !_basis_contains_ref(W, rW_raw) && !_basis_contains_ref(V, rW_raw)
+                _release_if_unaliased!(rW_raw, (rW, rV, fact.VH.r, v₀, w₀))
+            end
             h .*= βrV
             k .*= βrW
 
@@ -462,8 +474,14 @@ function _bischursolve_loop!(
             # Update the basis
             basistransform!(V, view(Q, :, 1:keep))
             _replace_slot!(V, keep + 1, rV)
+            if rV !== fact.VH.r && !_basis_contains_ref(V, rV) && !_basis_contains_ref(W, rV)
+                _release_if_unaliased!(rV, (rW, fact.WK.r, v₀, w₀))
+            end
             basistransform!(W, view(Z, :, 1:keep))
             _replace_slot!(W, keep + 1, rW)
+            if rW !== fact.WK.r && !_basis_contains_ref(W, rW) && !_basis_contains_ref(V, rW)
+                _release_if_unaliased!(rW, (fact.VH.r, v₀, w₀))
+            end
 
             # Step 9: update M; we can only do this now because by restoring the Arnoldi form where
             # the Rayleigh quotients have a Hessenberg form, we have further changed `Q` and `Z` and
