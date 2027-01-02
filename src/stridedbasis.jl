@@ -1453,6 +1453,10 @@ function _weighted_norm(b::StridedBasis, v)
     return nr
 end
 
+@inline function _cgs_orth_buf!(b::StridedBasis{<:Any, S}, ::Type{S}, k::Int) where {S}
+    return view(b.hbuf, 1:k)
+end
+
 function orthogonalize!!(v::T, b::StridedBasis{T}, alg::Orthogonalizer) where {T}
     S = promote_type(scalartype(v), scalartype(T))
     c = Vector{S}(undef, length(b))

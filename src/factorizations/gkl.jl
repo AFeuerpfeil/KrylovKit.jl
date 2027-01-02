@@ -367,13 +367,17 @@ function gklrecurrence(
     u = U[end]
     v = apply_adjoint(operator, u)
     v = add!!(v, V[end], -β)
-    v, = orthogonalize!!(v, V, ClassicalGramSchmidt())
+    Sv = promote_type(scalartype(v), scalartype(eltype(V)))
+    sv = _cgs_orth_buf!(V, Sv, length(V))
+    v, = orthogonalize!!(v, V, sv, ClassicalGramSchmidt())
     α = norm(v)
     v = scale!!(v, inv(α))
 
     r = apply_normal(operator, v)
     r = add!!(r, u, -α)
-    r, = orthogonalize!!(r, U, ClassicalGramSchmidt())
+    Su = promote_type(scalartype(r), scalartype(eltype(U)))
+    su = _cgs_orth_buf!(U, Su, length(U))
+    r, = orthogonalize!!(r, U, su, ClassicalGramSchmidt())
     β = norm(r)
     return v, r, α, β
 end
@@ -408,10 +412,14 @@ function gklrecurrence(
     v = add!!(v, V[end], -β)
     α = norm(v)
     nold = sqrt(abs2(α) + abs2(β))
-    while α < orth.η * nold
-        nold = α
-        v, = orthogonalize!!(v, V, ClassicalGramSchmidt())
-        α = norm(v)
+    if α < orth.η * nold
+        Sv = promote_type(scalartype(v), scalartype(eltype(V)))
+        sv = _cgs_orth_buf!(V, Sv, length(V))
+        while α < orth.η * nold
+            nold = α
+            v, = orthogonalize!!(v, V, sv, ClassicalGramSchmidt())
+            α = norm(v)
+        end
     end
     v = scale!!(v, inv(α))
 
@@ -419,10 +427,14 @@ function gklrecurrence(
     r = add!!(r, u, -α)
     β = norm(r)
     nold = sqrt(abs2(α) + abs2(β))
-    while eps(one(β)) < β < orth.η * nold
-        nold = β
-        r, = orthogonalize!!(r, U, ClassicalGramSchmidt())
-        β = norm(r)
+    if eps(one(β)) < β < orth.η * nold
+        Su = promote_type(scalartype(r), scalartype(eltype(U)))
+        su = _cgs_orth_buf!(U, Su, length(U))
+        while eps(one(β)) < β < orth.η * nold
+            nold = β
+            r, = orthogonalize!!(r, U, su, ClassicalGramSchmidt())
+            β = norm(r)
+        end
     end
 
     return v, r, α, β

@@ -408,6 +408,9 @@ function lanczosrecurrence(operator, V::Basis, β, orth::ModifiedGramSchmidt, po
     β = norm(w)
     return w, α, β
 end
+function _cgs_orth_buf!(::Basis, ::Type{S}, k::Int) where {S}
+    return Vector{S}(undef, k)
+end
 function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt2, pool = nothing)
     v = V[end]
     w = _apply_with_pool(operator, v, pool)
@@ -415,7 +418,9 @@ function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidt2, 
     w = add!!(w, V[end - 1], -β)
     w = add!!(w, v, -α)
 
-    w, s = orthogonalize!!(w, V, ClassicalGramSchmidt())
+    S = promote_type(scalartype(w), scalartype(eltype(V)))
+    s = _cgs_orth_buf!(V, S, length(V))
+    w, s = orthogonalize!!(w, V, s, ClassicalGramSchmidt())
     α += s[end]
     β = norm(w)
     return w, α, β
@@ -446,11 +451,15 @@ function lanczosrecurrence(operator, V::Basis, β, orth::ClassicalGramSchmidtIR,
     ab2 = abs2(α) + abs2(β)
     β = norm(w)
     nold = sqrt(abs2(β) + ab2)
-    while eps(one(β)) < β < orth.η * nold
-        nold = β
-        w, s = orthogonalize!!(w, V, ClassicalGramSchmidt())
-        α += s[end]
-        β = norm(w)
+    if eps(one(β)) < β < orth.η * nold
+        S = promote_type(scalartype(w), scalartype(eltype(V)))
+        s = _cgs_orth_buf!(V, S, length(V))
+        while eps(one(β)) < β < orth.η * nold
+            nold = β
+            w, s = orthogonalize!!(w, V, s, ClassicalGramSchmidt())
+            α += s[end]
+            β = norm(w)
+        end
     end
     return w, α, β
 end
