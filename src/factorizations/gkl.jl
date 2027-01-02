@@ -248,7 +248,7 @@ function initialize(iter::GKLIterator; verbosity::Int = KrylovDefaults.verbosity
     if copies_on_push(typeof(U)) && !_retains_proto(typeof(U))
         _release_if_unaliased!(u, (u₀, v, r))
     end
-    if copies_on_push(typeof(V)) && !_retains_proto(typeof(V)) && v !== u
+    if copies_on_push(typeof(V)) && !_retains_proto(typeof(V))
         _release_if_unaliased!(v, (u₀, r))
     end
     S = real(T)

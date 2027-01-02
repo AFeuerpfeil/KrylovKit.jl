@@ -271,9 +271,10 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                 push!(residuals, r)
                 push!(normresiduals, β)
                 if (k < K || converged >= howmany′ || numiter == maxiter) &&
+                        bv !== x₀ && bv !== vold && bv !== v && bv !== r &&
                         !_basis_contains_ref(V, bv) && !_vec_contains_ref(BV, bv) &&
                         !_vec_contains_ref(vectors, bv) && !_vec_contains_ref(residuals, bv)
-                    _release_if_unaliased!(bv, (x₀, vold, v, r))
+                    release!(bv)
                     bv_released = true
                 end
                 if (k == howmany′ && numiter == maxiter)

@@ -139,13 +139,20 @@ end
     return nothing
 end
 
+@inline function _vec_contains_ref_assigned_range(vs::AbstractVector, stop::Int, x)
+    @inbounds for i in 1:stop
+        isassigned(vs, i) && vs[i] === x && return true
+    end
+    return false
+end
+
 @inline function _release_fact_and_w!(state, keeps::Tuple, w::AbstractVector, max_w::Int)
     bases = _fact_bases(state)
     old_r = _fact_residual(state)
     @inbounds for j in 2:max_w
         isassigned(w, j) || continue
         wj = w[j]
-        if wj !== old_r && !_contains_id(wj, keeps) && !_vec_contains_ref_range(w, j - 1, wj) &&
+        if wj !== old_r && !_contains_id(wj, keeps) && !_vec_contains_ref_assigned_range(w, j - 1, wj) &&
                 !_any_basis_contains_ref(bases, wj)
             release!(wj)
         end
