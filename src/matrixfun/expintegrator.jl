@@ -146,6 +146,14 @@ end
     return false
 end
 
+@inline function _exp_pool_cap(pool_cap::Int, fact, w₀, u::Tuple, w::AbstractVector)
+    pool_cap == 0 && return 0
+    r = residual(fact)
+    V = basis(fact)
+    proto = V isa StridedBasis ? V.proto : nothing
+    return (r === proto || r === w₀ || _contains_id(r, u) || _vec_contains_ref(w, r)) ? 0 : pool_cap
+end
+
 @inline function _release_fact_and_w!(state, keeps::Tuple, w::AbstractVector, max_w::Int)
     bases = _fact_bases(state)
     old_r = _fact_residual(state)
@@ -251,11 +259,19 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     numops += 1
     sizehint!(fact, krylovdim)
 
+    # Solve-local recycling pool (cap=1 for concrete StridedBasis + in-place operators only;
+    # ONB, non-copy-in, and custom copy-in bases remain unchanged).
+    V0 = basis(fact)
+    r0 = residual(fact)
+    pool_cap = (alg.basis isa StridedBasisSpec && V0 isa StridedBasis && _supports_inplace_apply(A, r0)) ? 1 : 0
+    pool = pool_cap > 0 ? sizehint!(Vector{eltype(V0)}(), 1) : nothing
+
     # start outer iteration loop
     numiter = 1
     return try
-        _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
+        _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg, pool, pool_cap)
     finally
+        _pool_drain!(pool)
         # Note: `w[2:p+1]` are assigned before entering `try`; guard with `isassigned`
         # defensively in case of partial initialization and deduplicate aliases against
         # `keeps`, `w`, `basis(fact)`, and `residual(fact)` without allocating.
@@ -263,7 +279,7 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     end
 end
 
-function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, ::Type{S}, maxiter::Int, krylovdim::Int, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops::Int, numiter::Int, alg) where {T, S}
+function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, ::Type{S}, maxiter::Int, krylovdim::Int, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops::Int, numiter::Int, alg, pool, pool_cap::Int) where {T, S}
     while true
         K = length(fact)
         V = basis(fact)
@@ -391,7 +407,8 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
             end
         end
         if K < krylovdim
-            fact = expand!(iter, fact; verbosity = alg.verbosity)
+            step_cap = _exp_pool_cap(pool_cap, fact, w₀, u, w)
+            fact = expand!(iter, fact; verbosity = alg.verbosity, pool = pool, pool_cap = step_cap)
             numops += 1
         else
             for j in 1:p
@@ -441,7 +458,8 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
             else
                 iter = ArnoldiIterator(A, w[p + 1], alg.orth; basis = alg.basis, maxdim = krylovdim)
             end
-            fact = initialize!(iter, fact; verbosity = alg.verbosity)
+            step_cap = _exp_pool_cap(pool_cap, fact, w₀, u, w)
+            fact = initialize!(iter, fact; verbosity = alg.verbosity, pool = pool, pool_cap = step_cap)
             numops += 1
             numiter += 1
         end

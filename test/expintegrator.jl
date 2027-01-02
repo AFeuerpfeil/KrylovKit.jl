@@ -245,3 +245,68 @@ end
         @test yp ≈ yp_exact rtol = 10 * eps(real(T))
     end
 end
+
+struct _G10InplaceOp{M, G}
+    A::M
+    oop::Base.RefValue{Int}
+    inp::Base.RefValue{Int}
+    on_inp::G
+end
+_G10InplaceOp(A; on_inp = (op, y, x) -> y) = _G10InplaceOp(A, Ref(0), Ref(0), on_inp)
+(op::_G10InplaceOp)(x::AbstractVector) = (op.oop[] += 1; op.A * x)
+KrylovKit._supports_inplace_apply(::_G10InplaceOp, ::AbstractVector) = true
+function KrylovKit._apply_inplace!(y::AbstractVector, op::_G10InplaceOp, x::AbstractVector)
+    y === x && error("y === x")
+    op.inp[] += 1
+    mul!(y, op.A, x)
+    return op.on_inp(op, y, x)
+end
+
+@testset "StridedBasis 1-slot pool (expintegrator)" begin
+    rng = MersenneTwister(2027)
+    m = 24
+    A_sym = (M = randn(rng, m, m); (M + M') / 10 - 2I)
+    A_ns = randn(rng, m, m) / 10 - 1.5I
+    u0, u1, u2 = normalize(randn(rng, m)), normalize(randn(rng, m)), normalize(randn(rng, m))
+    for (A, mk, t, kd, us) in (
+            (A_sym, Lanczos, 0.05, 16, (u0,)),
+            (A_sym, Lanczos, 6.0, 5, (u0,)),
+            (A_sym, Lanczos, 6.0, 5, (u0, u1, u2)),
+            (A_ns, Arnoldi, 0.05, 16, (u0,)),
+            (A_ns, Arnoldi, 6.0, 5, (u0,)),
+            (A_ns, Arnoldi, 6.0, 5, (u0, u1, u2)),
+            (A_sym, Lanczos, 0.2 - 0.5im, 5, (u0, u1)),
+            (Float32.(A_sym), Lanczos, 0.5f0, 5, (Float32.(u0),)),
+        )
+        p = max(1, length(us) - 1)
+        tol = eltype(first(us)) === Float32 ? 1.0f-5 : 1.0e-9
+        op_o, op_s = _G10InplaceOp(A), _G10InplaceOp(A)
+        yo, io = expintegrator(op_o, t, us, mk(; krylovdim = kd, maxiter = 100, tol, verbosity = SILENT_LEVEL, basis = OrthonormalBasisSpec()))
+        ys, is = expintegrator(op_s, t, us, mk(; krylovdim = kd, maxiter = 100, tol, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+        @test is.converged == io.converged == 1 && is.numops == io.numops && is.numiter == io.numiter
+        @test ys ≈ yo rtol = tol
+        @test op_o.inp[] == (io.numiter - 1) * p
+        @test op_s.oop[] == p + 1 && op_s.inp[] == is.numops - (p + 1)
+    end
+    # Alias guard (p = 2): returning residual(fact) as w[2] on restart must not be overwritten via pool.
+    cap = Ref{Any}(nothing)
+    saved = Ref{Any}(nothing)
+    aliased = Ref(false)
+    op_al = _G10InplaceOp(A_ns; on_inp = (op, y, x) -> begin
+        aliased[] && y === cap[] && error("aliased w[2] overwritten")
+        op.inp[] == 1 && (cap[] = y)
+        op.inp[] == 2 && (aliased[] = true; mul!(cap[], A_ns, x); return cap[])
+        op.inp[] == 3 && (saved[] = copy(cap[])) # snapshot post-(j=1) add!!, pre-initialize!
+        return y
+    end)
+    expintegrator(op_al, 2.0, (u0, u1, u2), Arnoldi(; krylovdim = 2, maxiter = 2, tol = 1.0e-12, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    @test aliased[] && saved[] !== nothing && cap[] == saved[]
+    # Throw propagation, decline (nothing), and fresh-vector OOP fallback.
+    op_err = _G10InplaceOp(A_sym; on_inp = (op, y, x) -> (op.inp[] == 3 ? error("boom") : y))
+    @test_throws ErrorException expintegrator(op_err, 6.0, (u0,), Lanczos(; krylovdim = 5, maxiter = 10, tol = 1.0e-12, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    op_fb = _G10InplaceOp(A_sym; on_inp = (op, y, x) -> (op.inp[] == 1 ? nothing : op.inp[] == 2 ? A_sym * x : y))
+    yf, ifb = expintegrator(op_fb, 0.5, (u0,), Lanczos(; krylovdim = 5, maxiter = 100, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = StridedBasisSpec()))
+    yr, _ = expintegrator(A_sym, 0.5, (u0,), Lanczos(; krylovdim = 5, maxiter = 100, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = OrthonormalBasisSpec()))
+    @test ifb.converged == 1
+    @test yf ≈ yr rtol = 1.0e-12
+end
