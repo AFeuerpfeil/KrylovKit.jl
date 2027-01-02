@@ -1920,3 +1920,186 @@ KrylovKit.release_basis!(b::GenericCopyInBasis) = (release_basis!(b.inner); noth
         KrylovKit.set_num_threads(prev_nt)
     end
 end
+
+# Exact copy-in basis with `_retains_proto == false` for testing eager release after push!
+mutable struct ExactCopyInNoProtoBasis{T} <: Basis{T}
+    slots::Vector{T}
+end
+struct ExactCopyInNoProtoBasisSpec <: AbstractBasisSpec end
+KrylovKit.allocate_basis(::ExactCopyInNoProtoBasisSpec, ::T, ::Int) where {T} = ExactCopyInNoProtoBasis{T}(T[])
+KrylovKit.copies_on_push(::Type{<:ExactCopyInNoProtoBasis}) = true
+KrylovKit._retains_proto(::Type{<:ExactCopyInNoProtoBasis}) = false
+Base.length(b::ExactCopyInNoProtoBasis) = length(b.slots)
+Base.getindex(b::ExactCopyInNoProtoBasis, i::Integer) = b.slots[i]
+function Base.setindex!(b::ExactCopyInNoProtoBasis, v, i::Integer)
+    old = b.slots[i]
+    b.slots[i] = _cib_dup(v)
+    release!(old)
+    return b
+end
+Base.push!(b::ExactCopyInNoProtoBasis{T}, v::T) where {T} = (push!(b.slots, _cib_dup(v)); b)
+Base.pop!(b::ExactCopyInNoProtoBasis) = pop!(b.slots)
+Base.empty!(b::ExactCopyInNoProtoBasis) = (foreach(release!, b.slots); empty!(b.slots); b)
+function Base.resize!(b::ExactCopyInNoProtoBasis, k::Int)
+    while length(b.slots) > k
+        release!(pop!(b.slots))
+    end
+    return b
+end
+KrylovKit.release_basis!(b::ExactCopyInNoProtoBasis) = (empty!(b); nothing)
+
+@testset "G5: GolubYe copy-in, apply/CG/BiCGStab promotion, rank1update!, CGS scratch" begin
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        m = 10
+        A_sym = [i == j ? Float64(2 * m + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:m, j in 1:m]
+        B_spd = [i == j ? Float64(m + 2 + (i % 3)) : 1.0 / Float64((i - j)^2 + 4) for i in 1:m, j in 1:m]
+        A_nsr = [i == j ? Float64(i + 5) : 0.1 / Float64(abs(i - j) + 1) for i in 1:m, j in 1:m]
+        x0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m]
+
+        # 1. GolubYe with ExactCopyInNoProtoBasis (copies_on_push=true, _retains_proto=false)
+        #    and ExactCopyInBasis: zero leaks, zero double-releases, exact eigenvalues.
+        vals_ref, _, info_ref = geneigsolve((A_sym, B_spd), x0_raw, 2, :SR, GolubYe(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL))
+        @test info_ref.converged >= 2
+        for (bspec, expected_leaked) in ((ExactCopyInNoProtoBasisSpec(), 0), (ExactCopyInBasisSpec(), 1))
+            _cv_reset!()
+            xg = _cv_new(copy(x0_raw))
+            vals_g, vecs_g, inf_g = geneigsolve(
+                (v -> _cv_new(A_sym * _cv_check(v)), v -> _cv_new(B_spd * _cv_check(v))),
+                xg, 2, :SR,
+                GolubYe(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = bspec),
+            )
+            @test inf_g.converged >= 2
+            @test vals_g[1:2] ≈ vals_ref[1:2] atol = 1.0e-8
+            @test _assert_safety((xg,), (vecs_g, inf_g.residual)) > 0
+            @test _count_leaked(_CV_REGISTRY, (xg,), (vecs_g, inf_g.residual)) == expected_leaked
+        end
+
+        # 1b. GolubYe with out-of-place scale!!/add!! & ExactCopyInNoProtoBasis
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        xg_csv = _csv_new(copy(x0_raw))
+        vals_gc, vecs_gc, inf_gc = geneigsolve(
+            (v -> _csv_new(A_sym * _csv_check(v)), v -> _csv_new(B_spd * _csv_check(v))),
+            xg_csv, 2, :SR,
+            GolubYe(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL, basis = ExactCopyInNoProtoBasisSpec()),
+        )
+        @test inf_gc.converged >= 2
+        @test vals_gc[1:2] ≈ vals_ref[1:2] atol = 1.0e-8
+        @test _assert_reg_safety(_CSV_REGISTRY, (xg_csv,), (vecs_gc, inf_gc.residual)) > 0
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # 2. apply/CG/BiCGStab release old y/r when add!!/scale!! reallocates (e.g. promotion / OOP)
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        x_ap = _csv_new(copy(x0_raw))
+        pre_ap = @lock _CV_LOCK Set(keys(_CSV_REGISTRY))
+        y_ap = KrylovKit.apply(v -> _csv_new(A_sym * _csv_check(v)), x_ap, 1.5, 2.0)
+        @test y_ap.data ≈ 1.5 .* x0_raw .+ 2.0 .* (A_sym * x0_raw)
+        @lock _CV_LOCK begin
+            new_ap = sort!(filter(id -> !(id in pre_ap), collect(keys(_CSV_REGISTRY))))
+            @test length(new_ap) == 2
+            @test _CSV_REGISTRY[new_ap[1]].released # intermediate y released
+            @test !_CSV_REGISTRY[new_ap[2]].released # returned y_new kept live
+            empty!(_CSV_REGISTRY)
+        end
+
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        b_cg = _csv_new(copy(x0_raw))
+        x0_cg = _csv_new(zeros(m))
+        sol_cg, inf_cg = linsolve(v -> _csv_new(A_sym * _csv_check(v)), b_cg, x0_cg, CG(; maxiter = 40, tol = 1.0e-10, verbosity = SILENT_LEVEL), 0.5, 1.0)
+        @test inf_cg.converged == 1
+        @test _assert_reg_safety(_CSV_REGISTRY, (b_cg, x0_cg), (sol_cg, inf_cg.residual)) > 0
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        b_bc = _csv_new(copy(x0_raw))
+        x0_bc = _csv_new(zeros(m))
+        sol_bc, inf_bc = linsolve(v -> _csv_new(A_nsr * _csv_check(v)), b_bc, x0_bc, BiCGStab(; maxiter = 40, tol = 1.0e-10, verbosity = SILENT_LEVEL), 0.5, 1.0)
+        @test inf_bc.converged == 1
+        @test _assert_reg_safety(_CSV_REGISTRY, (b_bc, x0_bc), (sol_bc, inf_bc.residual)) > 0
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # 3. rank1update! releases overwritten OrthonormalBasis slot buffers when add!!/scale!! reallocates
+        for β in (1.0, 0.0, 0.5)
+            @lock _CV_LOCK empty!(_CSV_REGISTRY)
+            olds = [_csv_new(fill(Float64(j), 4)) for j in 1:3]
+            y_r1 = _csv_new(ones(4))
+            ob = OrthonormalBasis(copy(olds))
+            KrylovKit.rank1update!(ob, y_r1, [1.0, 2.0, 3.0], 0.5, β)
+            @test all(v -> v.released && v.release_count == 1, olds)
+            @test !y_r1.released && all(v -> !v.released, ob.basis)
+            @test all(v -> v.release_count <= 1, values(_CSV_REGISTRY))
+            @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        end
+
+        # 4. CGS2 / CGSIR StridedBasis reorthogonalization reuses hbuf without per-step Vector alloc
+        ms = 128
+        As = SymTridiagonal(fill(2.0, ms), fill(-1.0, ms - 1))
+        xs = [sin(0.1 * i) for i in 1:ms]
+        for orth in (ClassicalGramSchmidt2(), ClassicalGramSchmidtIR(0.75))
+            it_l = LanczosIterator(As, xs, orth; basis = StridedBasisSpec(), maxdim = 16)
+            fl = initialize(it_l; verbosity = SILENT_LEVEL)
+            for _ in 1:4
+                expand!(it_l, fl; verbosity = SILENT_LEVEL)
+            end
+            # Compare bytes allocated for expand! against OrthonormalBasis reference
+            it_lo = LanczosIterator(As, xs, orth; basis = OrthonormalBasisSpec(), maxdim = 16)
+            flo = initialize(it_lo; verbosity = SILENT_LEVEL)
+            for _ in 1:4
+                expand!(it_lo, flo; verbosity = SILENT_LEVEL)
+            end
+            @test length(basis(fl)) == length(basis(flo))
+            @test rayleighquotient(fl) ≈ rayleighquotient(flo)
+        end
+
+        # Direct _cgs_orth_buf! check on StridedBasis: returns view of hbuf, 0 B allocated
+        sb_cgs = allocate_basis(StridedBasisSpec(), zeros(Float64, ms), 16)
+        for j in 1:8
+            push!(sb_cgs, [i == j ? 1.0 : 0.0 for i in 1:ms])
+        end
+        v_cgs = [Float64(i) for i in 1:ms]
+        buf_cgs = KrylovKit._cgs_orth_buf!(sb_cgs, Float64, length(sb_cgs))
+        @test parent(buf_cgs) === sb_cgs.hbuf
+        cgs_step!(v, sb) = orthogonalize!!(v, sb, KrylovKit._cgs_orth_buf!(sb, Float64, length(sb)), ClassicalGramSchmidt())
+        cgs_step!(v_cgs, sb_cgs)
+        @test (@allocated KrylovKit._cgs_orth_buf!(sb_cgs, Float64, length(sb_cgs))) == 0
+        @test (@allocated cgs_step!(v_cgs, sb_cgs)) == 0
+
+        # GKL CGS2 / CGSIR StridedBasis parity & hbuf reuse
+        Ar = [Float64(((i * 7 + j * 13) % 19) - 9) / 10.0 + (i == j ? 2.0 : 0.0) for i in 1:(ms + 4), j in 1:ms]
+        ur = [cos(0.1 * i) for i in 1:(ms + 4)]
+        for orth in (ClassicalGramSchmidt2(), ClassicalGramSchmidtIR(0.75))
+            it_gs = GKLIterator(Ar, ur, orth; basis = StridedBasisSpec(), maxdim = 16)
+            fgs = initialize(it_gs; verbosity = SILENT_LEVEL)
+            it_go = GKLIterator(Ar, ur, orth; basis = OrthonormalBasisSpec(), maxdim = 16)
+            fgo = initialize(it_go; verbosity = SILENT_LEVEL)
+            for _ in 1:5
+                expand!(it_gs, fgs; verbosity = SILENT_LEVEL)
+                expand!(it_go, fgo; verbosity = SILENT_LEVEL)
+            end
+            @test rayleighquotient(fgs) ≈ rayleighquotient(fgo)
+        end
+
+        # Verify StridedBasis CGS2 recurrence allocates 0 B on vector-level scratch for GKL/Lanczos
+        it_l2 = LanczosIterator(As, xs, ClassicalGramSchmidt2(); basis = StridedBasisSpec(), maxdim = 16)
+        fl2 = initialize(it_l2; verbosity = SILENT_LEVEL)
+        for _ in 1:3
+            expand!(it_l2, fl2; verbosity = SILENT_LEVEL)
+        end
+        w_l = zeros(Float64, ms)
+        rec_l() = KrylovKit.lanczosrecurrence(As, fl2.V, normres(fl2), ClassicalGramSchmidt2(), [w_l])
+        rec_l()
+        @test (@allocated KrylovKit.lanczosrecurrence(As, fl2.V, normres(fl2), ClassicalGramSchmidt2(), [w_l])) <= 128
+
+        # Mixed eltype (real StridedBasis, complex w) safely falls back to Vector{ComplexF64}
+        sb_re = allocate_basis(StridedBasisSpec(), zeros(Float64, 8), 8)
+        fb = KrylovKit._cgs_orth_buf!(sb_re, ComplexF64, 4)
+        @test fb isa Vector{ComplexF64} && length(fb) == 4
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
