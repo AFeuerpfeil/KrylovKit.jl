@@ -576,99 +576,62 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
         next_idx = 1
         orig = b2
         orig_released = true
-        threaded_release_j = 1
         try
             if is_threadsafe_basis(b) && get_num_threads() > 1 && n > 1
-                orig_ro = copy(b2)
-                orig = orig_ro
+                orig = copy(b2)
                 orig_released = false
-                # `is_threadsafe_basis` only guarantees concurrent `getindex`; no `release!` or
-                # pool write may run while worker tasks execute arithmetic. A column stops at its
-                # first allocating `scale!!`/`add!!` (so the only superseded vector is still
-                # `orig_ro[j]`) and records its next row in `resume_row[j]`; such columns are
-                # finished serially after `@sync`, releasing intermediates eagerly there.
-                resume_row = Vector{Int}(undef, n)
-                let orig_ro = orig_ro, resume_row = resume_row
-                    @sync for J in splitrange(1:n, get_num_threads())
-                        Threads.@spawn for j in $J
-                            v_cur = scale!!(orig_ro[j], b[1], U[1, j])
-                            b2[j] = v_cur
-                            i = 2
-                            if v_cur === orig_ro[j]
-                                while i <= m
-                                    v_cur = add!!(v_cur, b[i], U[i, j])
-                                    b2[j] = v_cur
-                                    i += 1
-                                    v_cur === orig_ro[j] || break
-                                end
-                            end
-                            resume_row[j] = i
+                @sync for J in splitrange(1:n, get_num_threads())
+                    Threads.@spawn for j in $J
+                        b2[j] = scale!!(b2[j], b[1], U[1, j])
+                        for i in 2:m
+                            b2[j] = add!!(b2[j], b[i], U[i, j])
                         end
-                    end
-                    for j in 1:n
-                        v_cur = b2[j]
-                        for i in resume_row[j]:m
-                            v_prev = v_cur
-                            v_cur = add!!(v_prev, b[i], U[i, j])
-                            b2[j] = v_cur
-                            if v_cur !== v_prev && v_prev !== orig_ro[j]
-                                release!(v_prev)
-                            end
-                        end
-                    end
-                end
-                for j in 1:n
-                    threaded_release_j = j + 1
-                    if b2[j] !== orig_ro[j]
-                        use_pool ? _pool_release!(pool, orig_ro[j], pool_cap) : release!(orig_ro[j])
                     end
                 end
                 orig_released = true
+                for j in 1:n
+                    if b2[j] !== orig[j]
+                        use_pool ? _pool_release!(pool, orig[j], pool_cap) : release!(orig[j])
+                    end
+                end
             else
                 for j in 1:n
                     v = b2[j]
-                    v_cur = scale!!(v, b[1], U[1, j])
-                    b2[j] = v_cur
-                    v_released = v_cur !== v
+                    v_new = scale!!(v, b[1], U[1, j])
+                    v_released = v_new !== v
                     if v_released
+                        b2[j] = v_new
                         use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
                     end
                     for i in 2:m
-                        v_prev = v_cur
-                        v_cur = add!!(v_prev, b[i], U[i, j])
-                        b2[j] = v_cur
-                        if v_cur !== v_prev
-                            if v_prev !== v
-                                release!(v_prev)
-                            elseif !v_released
-                                v_released = true
-                                use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
-                            end
-                        end
+                        v_new = add!!(v_new, b[i], U[i, j])
+                    end
+                    b2[j] = v_new
+                    if !v_released && v_new !== v
+                        use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
                     end
                 end
             end
             for j in 1:n
                 if use_pool
-                    next_idx = j + 1
                     _replace_slot!(b, j, b2[j], pool, pool_cap)
                 else
                     _replace_slot!(b, j, b2[j])
-                    next_idx = j + 1
-                    copies && release!(b2[j])
-                end
-            end
-        catch
-            if !orig_released
-                for j in threaded_release_j:n
-                    if b2[j] !== orig[j] && (copies || use_pool || !_basis_contains_ref(b, orig[j]))
-                        use_pool ? _pool_release!(pool, orig[j], pool_cap) : release!(orig[j])
+                    if copies
+                        next_idx = j + 1
+                        release!(b2[j])
                     end
                 end
             end
-            for j in next_idx:n
-                if copies || use_pool || !_basis_contains_ref(b, b2[j])
-                    use_pool ? _pool_release!(pool, b2[j], pool_cap) : release!(b2[j])
+        catch
+            if copies
+                if !orig_released
+                    for j in 1:n
+                        b2[j] !== orig[j] && release!(orig[j])
+                    end
+                end
+                for j in next_idx:n
+                    release!(b2[j])
                 end
             end
             rethrow()
