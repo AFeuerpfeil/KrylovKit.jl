@@ -223,8 +223,9 @@ function initialize(
         end
     end
     if copies_on_push(typeof(V))
-        # Skip index 1: `first(X₁)` may be retained as `V.proto` (e.g. `StridedBasis`).
-        for i in 2:length(X₁.vec)
+        # Skip index 1 when `V` retains `first(X₁)` as `V.proto` (e.g. `StridedBasis`).
+        start_i = _retains_proto(typeof(V)) ? 2 : 1
+        for i in start_i:length(X₁.vec)
             xi = X₁.vec[i]
             if !_vec_contains_ref(X₀.vec, xi) && !_vec_contains_ref(AX₁.vec, xi) &&
                     !_vec_contains_ref_range(X₁.vec, i - 1, xi)
@@ -283,6 +284,7 @@ function expand!(
         1:bs_next
     )
     state.R.vec[1:bs_next] = Rnext.vec
+    resize!(state.R.vec, bs_next)
     state.norm_R = norm(Rnext)
     state.k += bs_next
     state.R_size = bs_next
@@ -379,8 +381,17 @@ function block_qr!(block::Block, tol::Real)
     remaining = collect(1:n)
     good_idx = Int[]
     while !isempty(remaining)
-        j = popat!(remaining, argmax([norm(block[l]) for l in remaining]))
-        β = norm(block[j])
+        best_pos = 1
+        best_norm = norm(block[remaining[1]])
+        @inbounds for pos in 2:length(remaining)
+            nm = norm(block[remaining[pos]])
+            if nm > best_norm
+                best_norm = nm
+                best_pos = pos
+            end
+        end
+        j = popat!(remaining, best_pos)
+        β = best_norm
         if tol < β < 100 * tol # DGKS reorthogonalization
             is_drift = true
             for (s, i) in enumerate(good_idx)
