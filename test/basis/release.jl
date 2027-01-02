@@ -2642,3 +2642,155 @@ end
         KrylovKit.set_num_threads(prev_nt)
     end
 end
+
+# Boom matrix for _basistransform_generic! exception-cleanup test
+struct _G9BoomMat <: AbstractMatrix{Float64} end
+Base.size(::_G9BoomMat) = (4, 3)
+Base.getindex(::_G9BoomMat, i::Int, j::Int) = (i == 2 && j == 2) ? error("boom") : Float64(i == j)
+
+@testset "G9: golubye, basistransform, gkl, blocklanczos, biarnoldi, expintegrator" begin
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # 1. golubye: v_unpushed bv release before overwrite on expand (K < krylovdim - converged)
+        #    and OOP zerovector temp release with CountingOutOfPlaceVec.
+        m_g = 12
+        A_g = [i == j ? Float64(2 * m_g + i) : 1.0 / Float64((i - j)^2 + 2) for i in 1:m_g, j in 1:m_g]
+        B_g = [i == j ? Float64(m_g + 2 + (i % 3)) : 1.0 / Float64((i - j)^2 + 4) for i in 1:m_g, j in 1:m_g]
+        x_g = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m_g]
+        _cv_reset!()
+        xg_cv = _cv_new(copy(x_g))
+        fA_cv = v -> _cv_new(A_g * _cv_check(v))
+        fB_cv = v -> _cv_new(B_g * _cv_check(v))
+        vals_g9, vecs_g9, inf_g9 = geneigsolve((fA_cv, fB_cv), xg_cv, 3, :SR, GolubYe(; krylovdim = 7, maxiter = 30, tol = 1.0e-10, verbosity = SILENT_LEVEL))
+        @test inf_g9.converged >= 3
+        @test _assert_safety((xg_cv,), (vecs_g9, inf_g9.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (xg_cv,), (vecs_g9, inf_g9.residual)) == 0
+
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        xg_csv = _csv_new(copy(x_g))
+        fA_csv = v -> _csv_new(A_g * _csv_check(v))
+        fB_csv = v -> _csv_new(B_g * _csv_check(v))
+        vals_gc, vecs_gc, inf_gc = geneigsolve((fA_csv, fB_csv), xg_csv, 2, :SR, GolubYe(; krylovdim = 7, maxiter = 25, tol = 1.0e-9, verbosity = SILENT_LEVEL))
+        @test inf_gc.converged >= 2
+        @test vals_gc[1:2] ≈ vals_g9[1:2] atol = 1.0e-7
+        @test _assert_reg_safety(_CSV_REGISTRY, (xg_csv,), (vecs_gc, inf_gc.residual)) > 0
+        @test _count_leaked(_CSV_REGISTRY, (xg_csv,), (vecs_gc, inf_gc.residual)) == 0
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # 2. _basistransform_generic!: OOP add!! intermediate release & exception cleanup for pooled OrthonormalBasis
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        b_oop = OrthonormalBasis([_csv_new(Float64[i == j for i in 1:4]) for j in 1:4])
+        U_oop = Matrix(qr(randn(4, 3)).Q)
+        pool_oop = CountingOutOfPlaceVec{Float64}[]
+        KrylovKit._basistransform_generic!(b_oop, U_oop, pool_oop, 4)
+        # All intermediates released or pooled; only the 4 live basis slots + pool entries remain unreleased.
+        live_b_ids = Set(v.id for v in b_oop.basis)
+        pool_ids = Set(v.id for v in pool_oop)
+        @test isempty(intersect(live_b_ids, pool_ids))
+        for v in values(_CSV_REGISTRY)
+            @test v.release_count <= 1
+            if !(v.id in live_b_ids) && !(v.id in pool_ids)
+                @test v.released
+            end
+        end
+        foreach(release!, b_oop.basis)
+        foreach(release!, pool_oop)
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+
+        # Exception during _basistransform_generic! with use_pool == true must return/release b2[1:n] without double-release.
+        _cv_reset!()
+        b_pool = OrthonormalBasis([_cv_new(Float64[i == j for i in 1:4]) for j in 1:4])
+        pool_exc = [_cv_new(zeros(4)) for _ in 1:2]
+        pool_exc_ids = Set(v.id for v in pool_exc)
+        @test_throws ErrorException KrylovKit._basistransform_generic!(b_pool, _G9BoomMat(), pool_exc, 8)
+        @test all(v -> !v.released && v.release_count == 0, b_pool.basis)
+        @test length(pool_exc) == 3
+        @test issubset(pool_exc_ids, Set(v.id for v in pool_exc))
+        @test all(v -> !v.released && v.release_count == 0, pool_exc)
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        foreach(release!, b_pool.basis)
+        foreach(release!, pool_exc)
+
+        # 3. GKL initialize seed release for ExactCopyInNoProtoBasisSpec (copies_on_push && !_retains_proto)
+        _cv_reset!()
+        m_k = 10
+        A_r = [Float64(((i * 7 + j * 13) % 23) - 11) / Float64(10 + i + j) + (i == j ? 2.0 : 0.0) for i in 1:(m_k + 3), j in 1:(m_k - 1)]
+        u0_k = _cv_new([Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:(m_k + 3)])
+        f_r = (v, ::Val{C}) where {C} = _cv_new((C ? A_r' : A_r) * _cv_check(v))
+        it_gk = GKLIterator(f_r, u0_k; basis = ExactCopyInNoProtoBasisSpec(), maxdim = 6)
+        fact_gk = initialize(it_gk; verbosity = SILENT_LEVEL)
+        @test _count_leaked(_CV_REGISTRY, (u0_k,), (fact_gk.U.slots, fact_gk.V.slots, fact_gk.r)) == 0
+        KrylovKit._release_fact!(fact_gk, (u0_k,))
+        @test _count_leaked(_CV_REGISTRY, (u0_k,), ()) == 0
+
+        # 4. BlockLanczos resize!(state.R.vec, bs_next) on rank drop & ExactCopyInNoProtoBasisSpec seed release
+        _cv_reset!()
+        D_bl = Matrix(Diagonal(collect(1.0:8.0)))
+        e1_bl = zeros(8); e1_bl[1] = 1.0
+        v2_bl = [Float64(i) for i in 1:8]; v2_bl[1] = 0.0
+        bx_bl = Block([_cv_new(e1_bl), _cv_new(v2_bl)])
+        f_bl = v -> _cv_new(D_bl * _cv_check(v))
+        it_bl = BlockLanczosIterator(f_bl, bx_bl, 8, ModifiedGramSchmidt2(), 1.0e-10; basis = ExactCopyInNoProtoBasisSpec())
+        fact_bl = initialize(it_bl; verbosity = SILENT_LEVEL)
+        @test length(fact_bl.R.vec) == fact_bl.R_size
+        expand!(it_bl, fact_bl; verbosity = SILENT_LEVEL)
+        @test fact_bl.R_size == 1
+        @test length(fact_bl.R.vec) == 1
+        @test _count_leaked(_CV_REGISTRY, (bx_bl,), (fact_bl.V.slots, fact_bl.R.vec)) == 0
+        foreach(release!, fact_bl.R.vec)
+        release_basis!(fact_bl.V)
+        @test _count_leaked(_CV_REGISTRY, (bx_bl,), ()) == 0
+
+        # 5. BiArnoldi cross-residual alias guard at L < krylovdim (rV === rW)
+        _cv_reset!()
+        A_bs = [i == j ? Float64(i) : 0.1 / Float64(abs(i - j) + 1) for i in 1:6, j in 1:6]
+        v0_bs = _cv_new([1.0, 0.2, -0.3, 0.4, -0.1, 0.5])
+        w0_bs = _cv_new([1.0, 0.2, -0.3, 0.4, -0.1, 0.5])
+        f_bs = (v, ::Val{C}) where {C} = _cv_new((C ? A_bs' : A_bs) * _cv_check(v))
+        vals_bs, (rv_bs, lv_bs), (iv_bs, iw_bs) = bieigsolve(f_bs, v0_bs, w0_bs, 1, :LR, BiArnoldi(; krylovdim = 5, maxiter = 10, tol = 1.0e-9, eager = true, verbosity = SILENT_LEVEL))
+        @test iv_bs.converged >= 1
+        @test _assert_safety((v0_bs, w0_bs), (rv_bs, lv_bs, iv_bs.residual, iw_bs.residual)) > 0
+        @test _count_leaked(_CV_REGISTRY, (v0_bs, w0_bs), (rv_bs, lv_bs, iv_bs.residual, iw_bs.residual)) == 0
+
+        # 6. expintegrator p == 1 fast path sanity & alias guard (w[2] === residual(fact) / w[2] === basis(fact)[1])
+        _cv_reset!()
+        A_ex = [i == j ? Float64(-i) : 0.05 for i in 1:6, j in 1:6]
+        u0_ex = _cv_new([1.0, -0.5, 0.25, 0.1, -0.2, 0.3])
+        ex_ref, inf_ex_ref = expintegrator(A_ex, 0.1, (copy(u0_ex.data),), Arnoldi(; krylovdim = 4, maxiter = 10, tol = 1.0e-9, verbosity = SILENT_LEVEL))
+        sol_ex, inf_ex = expintegrator(v -> _cv_new(A_ex * _cv_check(v)), 0.1, (u0_ex,), Arnoldi(; krylovdim = 4, maxiter = 10, tol = 1.0e-9, verbosity = SILENT_LEVEL))
+        @test inf_ex.converged == 1
+        @test sol_ex.data ≈ ex_ref atol = 1.0e-12
+        @test _assert_safety((u0_ex,), (sol_ex,)) > 0
+        @test _count_leaked(_CV_REGISTRY, (u0_ex,), (sol_ex,)) == 0
+
+        # Force w[2] === basis(fact)[1] on restart exit: _release_fact_keep_w! keeps it while releasing V, then loop releases once.
+        _cv_reset!()
+        ex_calls = Ref(0)
+        ex_b1 = Ref{Any}(nothing)
+        f_ex_al = v -> begin
+            ex_calls[] += 1
+            if ex_calls[] == 2
+                # Inside initialize(ArnoldiIterator), v is w[2] normalized; capture first basis-like output for return on restart.
+                out = _cv_new(A_ex * _cv_check(v))
+                ex_b1[] = out
+                return out
+            elseif ex_calls[] == 4 && ex_b1[] !== nothing
+                fill!(_cv_check(ex_b1[]), 0.0)
+                return ex_b1[]
+            end
+            return _cv_new(A_ex * _cv_check(v))
+        end
+        sol_ea9, inf_ea9 = expintegrator(f_ex_al, 1.0, (_cv_new([1.0, 0.5, -0.25, 0.1, 0.0, 0.2]),), Arnoldi(; krylovdim = 2, maxiter = 5, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test inf_ea9.converged == 1
+        @test ex_b1[] !== nothing && ex_b1[].release_count == 1
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test !sol_ea9.released
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
