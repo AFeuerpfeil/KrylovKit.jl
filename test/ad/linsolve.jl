@@ -148,4 +148,28 @@ end
         @test isapprox(Jf, Jf′; rtol = rtol)
     end
 end
+
+struct CountedLinOp{M}
+    A::M
+    calls::Base.RefValue{Int}
+end
+(op::CountedLinOp)(v) = op.A * v
+function ChainRulesCore.rrule(op::CountedLinOp, v)
+    op.calls[] += 1
+    y = op.A * v
+    return y, dy -> (NoTangent(), op.A' * dy)
+end
+
+@testset "rrule(linsolve, f, ...) invokes rrule_via_ad once" begin
+    A = [3.0 0.5; 0.2 2.0]
+    b = [1.0, 2.0]
+    x = zeros(2)
+    alg = GMRES(; tol = 1.0e-12, krylovdim = 2, maxiter = 1)
+    calls = Ref(0)
+    config = Zygote.ZygoteRuleConfig()
+    op = CountedLinOp(A, calls)
+    _, pb = ChainRulesCore.rrule(config, linsolve, op, b, x, alg, 0, 1; alg_rrule = alg)
+    @test calls[] == 1
+    @test pb(([1.0, 0.0], NoTangent()))[3] isa AbstractVector
+end
 end
