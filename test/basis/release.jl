@@ -2122,15 +2122,28 @@ end
         end
         # Direct CGS2 recurrence on StridedBasis reuses hbuf (no extra Vector{Float64} alloc vs ClassicalGramSchmidt)
         sb_gy = allocate_basis(StridedBasisSpec(), zeros(Float64, ms), 16)
+        ob_gy = allocate_basis(OrthonormalBasisSpec(), zeros(Float64, ms), 16)
         for j in 1:8
-            push!(sb_gy, [i == j ? 1.0 : 0.0 for i in 1:ms])
+            ej = [i == j ? 1.0 : 0.0 for i in 1:ms]
+            push!(sb_gy, ej)
+            push!(ob_gy, copy(ej))
         end
-        f_gy_pair = (v -> v, v -> v)
-        KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt2())
-        b_cgs2 = @allocated KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt2())
-        KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt())
-        b_cgs1 = @allocated KrylovKit.golubyerecurrence(f_gy_pair, 1.0, sb_gy, 0.5, ClassicalGramSchmidt())
+        sb_gy_8_before = copy(sb_gy[8])
+        buf_a = similar(sb_gy[1])
+        buf_b = similar(sb_gy[1])
+        f_gy_pair = (v -> copyto!(buf_a, v), v -> copyto!(buf_b, v))
+        w_s, α_s, β_s, _ = KrylovKit.golubyerecurrence(f_gy_pair, 0.5, sb_gy, 0.5, ClassicalGramSchmidt2())
+        w_s_copy = copy(w_s)
+        w_o, α_o, β_o, _ = KrylovKit.golubyerecurrence(f_gy_pair, 0.5, ob_gy, 0.5, ClassicalGramSchmidt2())
+        @test w_s_copy ≈ w_o
+        @test α_s ≈ α_o
+        @test β_s ≈ β_o
+        @test sb_gy[8] == sb_gy_8_before
+        b_cgs2 = @allocated KrylovKit.golubyerecurrence(f_gy_pair, 0.5, sb_gy, 0.5, ClassicalGramSchmidt2())
+        KrylovKit.golubyerecurrence(f_gy_pair, 0.5, sb_gy, 0.5, ClassicalGramSchmidt())
+        b_cgs1 = @allocated KrylovKit.golubyerecurrence(f_gy_pair, 0.5, sb_gy, 0.5, ClassicalGramSchmidt())
         @test b_cgs2 == b_cgs1
+        @test sb_gy[8] == sb_gy_8_before
 
         # 2. BiCGStab half-step s_tmp OOP reallocation + aliased Axh/s guards
         #    Test both iter 1 (lines 84-101) and loop iter >= 2 (lines 179-196)
