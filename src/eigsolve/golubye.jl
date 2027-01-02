@@ -88,6 +88,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
 end
 
 function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int, which::Selector, alg::GolubYe, krylovdim::Int, maxiter::Int, tol, ::Type{T}, ρ, vold, v, v_released::Bool, bv, r, α, β, K::Int, values, vectors, residuals, normresiduals, converged::Int, numiter::Int, numops::Int) where {T}
+    bv_released = false
     while true
         β = norm(r)
         if β <= tol && K < howmany′
@@ -112,7 +113,14 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                         !_vec_contains_ref(vectors, v_prev) && !_vec_contains_ref(residuals, v_prev)
                     _release_if_unaliased!(v_prev, (x₀, bv))
                 end
+                bv_prev = bv
                 av, bv = genapply(f, v)
+                if !bv_released && bv_prev !== bv && !_basis_contains_ref(V, bv_prev) &&
+                        !_vec_contains_ref(BV, bv_prev) && !_vec_contains_ref(vectors, bv_prev) &&
+                        !_vec_contains_ref(residuals, bv_prev)
+                    _release_if_unaliased!(bv_prev, (x₀, vold, v, av, r))
+                end
+                bv_released = false
                 numops += 1
                 av_raw = av
                 av = add!!(av, bv, -ρ)
@@ -151,7 +159,14 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                         !_vec_contains_ref(vectors, v_prev) && !_vec_contains_ref(residuals, v_prev)
                     _release_if_unaliased!(v_prev, (x₀, vold, bv))
                 end
+                bv_prev = bv
                 av, bv = genapply(f, v)
+                if !bv_released && bv_prev !== bv && !_basis_contains_ref(V, bv_prev) &&
+                        !_vec_contains_ref(BV, bv_prev) && !_vec_contains_ref(vectors, bv_prev) &&
+                        !_vec_contains_ref(residuals, bv_prev)
+                    _release_if_unaliased!(bv_prev, (x₀, vold, v, av, r))
+                end
+                bv_released = false
                 numops += 1
                 av_raw = av
                 av = add!!(av, bv, -ρ)
@@ -212,13 +227,30 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             resize!(residuals, 0)
             resize!(normresiduals, 0)
             v_unpushed = false
+            bv_released = false
             for k in 1:K
                 z = view(Z, :, p[k])
+                v_prev = v
+                v_prev_rel = v_released
                 t_v = zerovector(vold)
                 v = unproject!!(t_v, V, z)
                 t_v !== v && _release_if_unaliased!(t_v, (x₀, vold, v))
                 v_released = false
-                av, bv = genapply(f, v)
+                if !v_prev_rel && v_prev !== v && !_basis_contains_ref(V, v_prev) &&
+                        !_vec_contains_ref(BV, v_prev) && !_vec_contains_ref(vectors, v_prev) &&
+                        !_vec_contains_ref(residuals, v_prev)
+                    _release_if_unaliased!(v_prev, (x₀, vold, bv, r))
+                end
+                av, bv_new = genapply(f, v)
+                bv_old = bv
+                bv_old_rel = bv_released
+                bv = bv_new
+                bv_released = false
+                if !bv_old_rel && bv_old !== bv && !_basis_contains_ref(V, bv_old) &&
+                        !_vec_contains_ref(BV, bv_old) && !_vec_contains_ref(vectors, bv_old) &&
+                        !_vec_contains_ref(residuals, bv_old)
+                    _release_if_unaliased!(bv_old, (x₀, vold, v, av, r))
+                end
                 numops += 1
                 ρ = checkhermitian(inner(v, av)) / checkposdef(inner(v, bv))
                 r = add!!(av, bv, -ρ)
@@ -242,6 +274,7 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                         !_basis_contains_ref(V, bv) && !_vec_contains_ref(BV, bv) &&
                         !_vec_contains_ref(vectors, bv) && !_vec_contains_ref(residuals, bv)
                     _release_if_unaliased!(bv, (x₀, vold, v, r))
+                    bv_released = true
                 end
                 if (k == howmany′ && numiter == maxiter)
                     break
@@ -253,7 +286,7 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                             !_vec_contains_ref(vectors, v) && !_vec_contains_ref(residuals, v)
                         _release_if_unaliased!(v, (x₀, vold))
                     end
-                    if !_basis_contains_ref(V, bv) && !_vec_contains_ref(BV, bv) &&
+                    if !bv_released && !_basis_contains_ref(V, bv) && !_vec_contains_ref(BV, bv) &&
                             !_vec_contains_ref(vectors, bv) && !_vec_contains_ref(residuals, bv)
                         _release_if_unaliased!(bv, (x₀, vold, v))
                     end
@@ -298,9 +331,12 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             HHA[K, K + 1] = β
             βold = β
             bv_prev = bv
+            bv_prev_rel = bv_released
             r, α, β, bv = golubyerecurrence(f, ρ, V, βold, alg.orth)
-            if bv_prev !== bv && !_basis_contains_ref(V, bv_prev) && !_vec_contains_ref(BV, bv_prev) &&
-                    !_vec_contains_ref(vectors, bv_prev) && !_vec_contains_ref(residuals, bv_prev)
+            bv_released = false
+            if !bv_prev_rel && bv_prev !== bv && !_basis_contains_ref(V, bv_prev) &&
+                    !_vec_contains_ref(BV, bv_prev) && !_vec_contains_ref(vectors, bv_prev) &&
+                    !_vec_contains_ref(residuals, bv_prev)
                 _release_if_unaliased!(bv_prev, (x₀, vold, v, r))
             end
             numops += 1
