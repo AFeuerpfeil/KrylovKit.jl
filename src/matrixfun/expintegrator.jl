@@ -379,7 +379,11 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
                 w_old = w[j + 1]
                 wj = w[j]
                 w_new = if _supports_inplace_apply(A, wj) &&
-                        w_old !== w₀ && w_old !== wj && !_contains_id(w_old, u)
+                        w_old !== w₀ && w_old !== wj && !_contains_id(w_old, u) &&
+                        !_vec_contains_ref_range(w, j, w_old) &&
+                        !_vec_contains_ref(view(w, (j + 2):(p + 1)), w_old) &&
+                        w_old !== residual(fact) &&
+                        !_basis_contains_ref(basis(fact), w_old)
                     res = _apply_inplace!(w_old, A, wj)
                     res === nothing ? apply(A, wj) : res
                 else
