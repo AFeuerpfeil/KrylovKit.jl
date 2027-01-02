@@ -28,7 +28,7 @@ function orthogonalprojector(vecs, n, G::Cholesky)
         @inbounds for i in 1:n
             overlaps[i] = inner(vecs[i], w)
         end
-        overlaps = ldiv!(G, overlaps)
+        ldiv!(G, overlaps)
         w′ = zerovector(w)
         @inbounds for i in 1:n
             w′ = VectorInterface.add!!(w′, vecs[i], +overlaps[i])
@@ -43,7 +43,7 @@ function orthogonalcomplementprojector(vecs, n, G::Cholesky)
         @inbounds for i in 1:n
             overlaps[i] = inner(vecs[i], w)
         end
-        overlaps = ldiv!(G, overlaps)
+        ldiv!(G, overlaps)
         w′ = scale(w, 1)
         @inbounds for i in 1:n
             w′ = VectorInterface.add!!(w′, vecs[i], -overlaps[i])
