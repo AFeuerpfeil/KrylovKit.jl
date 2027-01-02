@@ -45,7 +45,9 @@ Base.sizehint!(b::Basis, ::Int) = b
 
 function Base.:*(b::Basis, x::AbstractVector)
     y = zerovector(first(b), promote_type(scalartype(x), scalartype(first(b))))
-    return unproject!!(y, b, x)
+    res = unproject!!(y, b, x)
+    res !== y && release!(y)
+    return res
 end
 
 # Optional I/O-avoidance and copy hooks
