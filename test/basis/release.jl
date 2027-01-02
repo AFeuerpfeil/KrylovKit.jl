@@ -2648,6 +2648,75 @@ struct _G9BoomMat <: AbstractMatrix{Float64} end
 Base.size(::_G9BoomMat) = (4, 3)
 Base.getindex(::_G9BoomMat, i::Int, j::Int) = (i == 2 && j == 2) ? error("boom") : Float64(i == j)
 
+# Out-of-place tracking vector that detects any concurrent release! calls via atomics
+mutable struct _G9ThrOopVec{T <: Number}
+    id::Int
+    data::Vector{T}
+    released::Bool
+    release_count::Threads.Atomic{Int}
+end
+const _G9_THR_REGISTRY = Dict{Int, _G9ThrOopVec}()
+const _G9_THR_ACTIVE = Threads.Atomic{Int}(0)
+const _G9_THR_PEAK = Threads.Atomic{Int}(0)
+const _G9_THR_RELEASES = Threads.Atomic{Int}(0)
+function _g9t_new(data::Vector{T}) where {T <: Number}
+    return @lock _CV_LOCK begin
+        id = (_CV_NEXT_ID[] += 1)
+        v = _G9ThrOopVec{T}(id, data, false, Threads.Atomic{Int}(0))
+        _CV_TRACKING[] && (_G9_THR_REGISTRY[id] = v)
+        v
+    end
+end
+_g9t_check(v::_G9ThrOopVec) = v.released ? error("Use-after-release on _G9ThrOopVec(id=$(v.id))") : v.data
+function KrylovKit.release!(v::_G9ThrOopVec)
+    cur = Threads.atomic_add!(_G9_THR_ACTIVE, 1) + 1
+    while true
+        prev = _G9_THR_PEAK[]
+        cur <= prev && break
+        Threads.atomic_cas!(_G9_THR_PEAK, prev, cur) === prev && break
+    end
+    Threads.atomic_add!(_G9_THR_RELEASES, 1)
+    try
+        yield()
+        rc = Threads.atomic_add!(v.release_count, 1) + 1
+        if rc == 1
+            v.released = true
+            fill!(v.data, eltype(v.data)(NaN))
+        end
+    finally
+        Threads.atomic_sub!(_G9_THR_ACTIVE, 1)
+    end
+    return nothing
+end
+VectorInterface.scalartype(::Type{_G9ThrOopVec{T}}) where {T} = T
+VectorInterface.zerovector(v::_G9ThrOopVec, ::Type{S}) where {S <: Number} = _g9t_new(zeros(S, length(_g9t_check(v))))
+VectorInterface.zerovector!!(v::_G9ThrOopVec) = _g9t_new(zeros(eltype(v.data), length(_g9t_check(v))))
+VectorInterface.scale(v::_G9ThrOopVec, α::Number) = _g9t_new(scale(_g9t_check(v), α))
+VectorInterface.scale!!(v::_G9ThrOopVec, α::Number) = _g9t_new(scale(_g9t_check(v), α))
+VectorInterface.scale!!(w::_G9ThrOopVec, v::_G9ThrOopVec, α::Number) = (_g9t_check(w); _g9t_new(scale(_g9t_check(v), α)))
+VectorInterface.add(v::_G9ThrOopVec, w::_G9ThrOopVec, α::Number, β::Number) = _g9t_new(add(_g9t_check(v), _g9t_check(w), α, β))
+VectorInterface.add!!(v::_G9ThrOopVec, w::_G9ThrOopVec, α::Number, β::Number) = _g9t_new(add(_g9t_check(v), _g9t_check(w), α, β))
+VectorInterface.inner(v::_G9ThrOopVec, w::_G9ThrOopVec) = inner(_g9t_check(v), _g9t_check(w))
+VectorInterface.norm(v::_G9ThrOopVec) = norm(_g9t_check(v))
+_collect_generic_ids!(ids, v::_G9ThrOopVec) = push!(ids, v.id)
+
+# Wrapper for GKL v === u alias test on ExactCopyInNoProtoBasisSpec
+struct _G9AliasUV
+    inner::CountingVec{Float64}
+end
+const _G9_SHARED_UV = Ref{Any}(nothing)
+const _G9_SCALE_CALLS = Ref(0)
+KrylovKit.release!(x::_G9AliasUV) = KrylovKit.release!(x.inner)
+VectorInterface.scalartype(::Type{_G9AliasUV}) = Float64
+VectorInterface.zerovector(x::_G9AliasUV, ::Type{Float64}) = _G9AliasUV(zerovector(x.inner, Float64))
+VectorInterface.scale(x::_G9AliasUV, α::Number) = (_G9_SCALE_CALLS[] += 1; _G9_SHARED_UV[])
+VectorInterface.scale!!(x::_G9AliasUV, α::Number) = _G9AliasUV(scale!!(x.inner, α))
+VectorInterface.scale!!(w::_G9AliasUV, x::_G9AliasUV, α::Number) = _G9AliasUV(scale!!(w.inner, x.inner, α))
+VectorInterface.add!!(x::_G9AliasUV, y::_G9AliasUV, α::Number, β::Number) = _G9AliasUV(add!!(x.inner, y.inner, α, β))
+VectorInterface.inner(x::_G9AliasUV, y::_G9AliasUV) = inner(x.inner, y.inner)
+VectorInterface.norm(x::_G9AliasUV) = norm(x.inner)
+_cib_dup(x::_G9AliasUV) = _G9AliasUV(_cib_dup(x.inner))
+
 @testset "G9: golubye, basistransform, gkl, blocklanczos, biarnoldi, expintegrator" begin
     prev_nt = KrylovKit.get_num_threads()
     KrylovKit.disable_threads()
@@ -2795,10 +2864,82 @@ Base.getindex(::_G9BoomMat, i::Int, j::Int) = (i == 2 && j == 2) ? error("boom")
         @test ex_b1[] !== nothing && ex_b1[].release_count == 1
         @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
         @test !sol_ea9.released
+
+        # 7. expintegrator partial-w cleanup: _release_fact_and_w! must skip unassigned slots (incl. i=1).
+        _cv_reset!()
+        u0_pw = _cv_new([1.0, 0.0, 0.0, 0.0])
+        it_pw = ArnoldiIterator(v -> _cv_new(A_ex[1:4, 1:4] * _cv_check(v)), u0_pw; maxdim = 3)
+        fact_pw = initialize(it_pw; verbosity = SILENT_LEVEL)
+        w_partial = Vector{CountingVec{Float64}}(undef, 3)
+        w_partial[2] = _cv_new([0.0, 1.0, 0.0, 0.0])
+        KrylovKit._release_fact_and_w!(fact_pw, (u0_pw,), w_partial, 3)
+        @test w_partial[2].released && w_partial[2].release_count == 1
+        @test _count_leaked(_CV_REGISTRY, (u0_pw,), ()) == 0
+
+        # 8. GKL initialize with v === u on ExactCopyInNoProtoBasisSpec must release the aliased vector once.
+        _cv_reset!()
+        shared_uv = _cv_new([1.0, 0.0, 0.0, 0.0])
+        u0_alias = _cv_new([1.0, 0.0, 0.0, 0.0])
+        _G9_SHARED_UV[] = _G9AliasUV(shared_uv)
+        _G9_SCALE_CALLS[] = 0
+        u0_gu = _G9AliasUV(u0_alias)
+        f_gu = (x, ::Val{C}) where {C} = _G9AliasUV(_cv_new(copy(_cv_check(x.inner))))
+        it_gu = GKLIterator(f_gu, u0_gu; basis = ExactCopyInNoProtoBasisSpec(), maxdim = 4)
+        fact_gu = initialize(it_gu; verbosity = SILENT_LEVEL)
+        @test _G9_SCALE_CALLS[] >= 2
+        @test shared_uv.released && shared_uv.release_count == 1
+        KrylovKit._release_fact!(fact_gu, (u0_gu,))
+        @test !u0_alias.released && u0_alias.release_count == 0
+        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test _count_leaked(_CV_REGISTRY, (u0_alias,), ()) == 0
     finally
         _CV_TRACKING[] = false
         _cv_reset!()
         @lock _CV_LOCK empty!(_CSV_REGISTRY)
         KrylovKit.set_num_threads(prev_nt)
+    end
+end
+
+@testset "G9 threaded OOP _basistransform_generic! serializes release! and cleans up on throw" begin
+    if Threads.nthreads() > 1
+        prev_nt = KrylovKit.get_num_threads()
+        KrylovKit.set_num_threads(min(4, Threads.nthreads()))
+        _CV_TRACKING[] = true
+        try
+            # Normal threaded OOP path (n = 6 > 1, m = 6)
+            @lock _CV_LOCK empty!(_G9_THR_REGISTRY)
+            _G9_THR_ACTIVE[] = 0
+            _G9_THR_PEAK[] = 0
+            _G9_THR_RELEASES[] = 0
+            b_thr = OrthonormalBasis([_g9t_new(Float64[i == j for i in 1:6]) for j in 1:6])
+            U_thr = Matrix(qr(randn(6, 6)).Q)
+            KrylovKit._basistransform_generic!(b_thr, U_thr, nothing, 0)
+            @test _G9_THR_RELEASES[] > 0
+            @test _G9_THR_PEAK[] == 1
+            @test all(v -> v.release_count[] <= 1, values(_G9_THR_REGISTRY))
+            @test _count_leaked(_G9_THR_REGISTRY, (), (b_thr.basis,)) == 0
+            foreach(release!, b_thr.basis)
+            @test _count_leaked(_G9_THR_REGISTRY, (), ()) == 0
+
+            # Throwing threaded OOP path (_G9BoomMat: size (4, 3), throws at (2, 2))
+            @lock _CV_LOCK empty!(_G9_THR_REGISTRY)
+            _G9_THR_ACTIVE[] = 0
+            _G9_THR_PEAK[] = 0
+            _G9_THR_RELEASES[] = 0
+            b_boom = OrthonormalBasis([_g9t_new(Float64[i == j for i in 1:4]) for j in 1:4])
+            @test_throws CompositeException KrylovKit._basistransform_generic!(b_boom, _G9BoomMat(), nothing, 0)
+            @test _G9_THR_PEAK[] <= 1
+            @test all(v -> v.release_count[] <= 1, values(_G9_THR_REGISTRY))
+            @test all(v -> !v.released && v.release_count[] == 0, b_boom.basis)
+            @test _count_leaked(_G9_THR_REGISTRY, (), (b_boom.basis,)) == 0
+            foreach(release!, b_boom.basis)
+            @test _count_leaked(_G9_THR_REGISTRY, (), ()) == 0
+        finally
+            _CV_TRACKING[] = false
+            @lock _CV_LOCK empty!(_G9_THR_REGISTRY)
+            KrylovKit.set_num_threads(prev_nt)
+        end
+    else
+        @test true
     end
 end
