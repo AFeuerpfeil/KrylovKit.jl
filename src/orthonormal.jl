@@ -576,62 +576,77 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
         next_idx = 1
         orig = b2
         orig_released = true
+        threaded_release_j = 1
         try
             if is_threadsafe_basis(b) && get_num_threads() > 1 && n > 1
                 orig = copy(b2)
                 orig_released = false
                 @sync for J in splitrange(1:n, get_num_threads())
                     Threads.@spawn for j in $J
-                        b2[j] = scale!!(b2[j], b[1], U[1, j])
+                        v_cur = scale!!(b2[j], b[1], U[1, j])
+                        b2[j] = v_cur
                         for i in 2:m
-                            b2[j] = add!!(b2[j], b[i], U[i, j])
+                            v_prev = v_cur
+                            v_cur = add!!(v_prev, b[i], U[i, j])
+                            b2[j] = v_cur
+                            if v_cur !== v_prev && v_prev !== orig[j]
+                                release!(v_prev)
+                            end
                         end
                     end
                 end
-                orig_released = true
                 for j in 1:n
                     if b2[j] !== orig[j]
                         use_pool ? _pool_release!(pool, orig[j], pool_cap) : release!(orig[j])
                     end
+                    threaded_release_j = j + 1
                 end
+                orig_released = true
             else
                 for j in 1:n
                     v = b2[j]
-                    v_new = scale!!(v, b[1], U[1, j])
-                    v_released = v_new !== v
+                    v_cur = scale!!(v, b[1], U[1, j])
+                    b2[j] = v_cur
+                    v_released = v_cur !== v
                     if v_released
-                        b2[j] = v_new
                         use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
                     end
                     for i in 2:m
-                        v_new = add!!(v_new, b[i], U[i, j])
-                    end
-                    b2[j] = v_new
-                    if !v_released && v_new !== v
-                        use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
+                        v_prev = v_cur
+                        v_cur = add!!(v_prev, b[i], U[i, j])
+                        b2[j] = v_cur
+                        if v_cur !== v_prev
+                            if v_prev !== v
+                                release!(v_prev)
+                            elseif !v_released
+                                v_released = true
+                                use_pool ? _pool_release!(pool, v, pool_cap) : release!(v)
+                            end
+                        end
                     end
                 end
             end
             for j in 1:n
                 if use_pool
+                    next_idx = j + 1
                     _replace_slot!(b, j, b2[j], pool, pool_cap)
                 else
                     _replace_slot!(b, j, b2[j])
-                    if copies
-                        next_idx = j + 1
-                        release!(b2[j])
-                    end
+                    next_idx = j + 1
+                    copies && release!(b2[j])
                 end
             end
         catch
-            if copies
-                if !orig_released
-                    for j in 1:n
-                        b2[j] !== orig[j] && release!(orig[j])
+            if !orig_released
+                for j in threaded_release_j:n
+                    if b2[j] !== orig[j] && (copies || use_pool || !_basis_contains_ref(b, orig[j]))
+                        use_pool ? _pool_release!(pool, orig[j], pool_cap) : release!(orig[j])
                     end
                 end
-                for j in next_idx:n
-                    release!(b2[j])
+            end
+            for j in next_idx:n
+                if copies || use_pool || !_basis_contains_ref(b, b2[j])
+                    use_pool ? _pool_release!(pool, b2[j], pool_cap) : release!(b2[j])
                 end
             end
             rethrow()
