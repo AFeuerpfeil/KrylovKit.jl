@@ -231,7 +231,9 @@ function initialize(iter::GKLIterator; verbosity::Int = KrylovDefaults.verbosity
         r = scale!!(Av₀, 1 / (α * β₀))
         _release_if_unaliased!(Av₀, (u₀, v₀, u, v, r))
     else
-        r = scale!!(zerovector(u), Av₀, 1 / (α * β₀))
+        t_r = zerovector(u)
+        r = scale!!(t_r, Av₀, 1 / (α * β₀))
+        t_r !== r && _release_if_unaliased!(t_r, (u₀, v₀, u, v, r, Av₀))
         _release_if_unaliased!(Av₀, (u₀, v₀, u, v, r))
     end
     _release_if_unaliased!(v₀, (u₀, u, v, r))
@@ -243,6 +245,12 @@ function initialize(iter::GKLIterator; verbosity::Int = KrylovDefaults.verbosity
     push!(U, u)
     V = allocate_basis(iter.basis, v, maxdim)
     push!(V, v)
+    if copies_on_push(typeof(U)) && !_retains_proto(typeof(U))
+        _release_if_unaliased!(u, (u₀, v, r))
+    end
+    if copies_on_push(typeof(V)) && !_retains_proto(typeof(V)) && v !== u
+        _release_if_unaliased!(v, (u₀, r))
+    end
     S = real(T)
     αs = S[α]
     βs = S[β]
