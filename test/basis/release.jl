@@ -2416,3 +2416,229 @@ end
         KrylovKit.set_num_threads(prev_nt)
     end
 end
+
+# In-place tracking vector whose `unproject!!` always returns a fresh buffer.
+# Isolates `unproject!!` reallocation release paths inside BiArnoldi (expansion & restart).
+mutable struct G8OopUnprojVec{T <: Number}
+    id::Int
+    data::Vector{T}
+    released::Bool
+    release_count::Int
+end
+const _G8_UNPROJ_REGISTRY = Dict{Int, G8OopUnprojVec}()
+const _G8_UNPROJ_CALLS = Ref(0)
+const _G8_UNPROJ_NEXT_ID = Ref(0)
+function _g8u_new(data::Vector{T}) where {T <: Number}
+    return @lock _CV_LOCK begin
+        id = (_G8_UNPROJ_NEXT_ID[] += 1)
+        v = G8OopUnprojVec{T}(id, data, false, 0)
+        _CV_TRACKING[] && (_G8_UNPROJ_REGISTRY[id] = v)
+        v
+    end
+end
+_g8u_check(v::G8OopUnprojVec) = v.released ? error("Use-after-release on G8OopUnprojVec(id=$(v.id))") : v.data
+function KrylovKit.release!(v::G8OopUnprojVec)
+    v.release_count += 1
+    if !v.released
+        v.released = true
+        fill!(v.data, eltype(v.data)(NaN))
+    end
+    return nothing
+end
+VectorInterface.scalartype(::Type{G8OopUnprojVec{T}}) where {T} = T
+VectorInterface.zerovector(v::G8OopUnprojVec, ::Type{S}) where {S <: Number} = _g8u_new(zeros(S, length(_g8u_check(v))))
+VectorInterface.zerovector!(v::G8OopUnprojVec) = (fill!(_g8u_check(v), zero(eltype(v.data))); v)
+VectorInterface.zerovector!!(v::G8OopUnprojVec) = (fill!(_g8u_check(v), zero(eltype(v.data))); v)
+VectorInterface.scale(v::G8OopUnprojVec, α::Number) = _g8u_new(scale(_g8u_check(v), α))
+VectorInterface.scale!(v::G8OopUnprojVec, α::Number) = (scale!(_g8u_check(v), α); v)
+VectorInterface.scale!(w::G8OopUnprojVec, v::G8OopUnprojVec, α::Number) = (scale!(_g8u_check(w), _g8u_check(v), α); w)
+VectorInterface.scale!!(v::G8OopUnprojVec, α::Number) = (scale!(_g8u_check(v), α); v)
+VectorInterface.scale!!(w::G8OopUnprojVec, v::G8OopUnprojVec, α::Number) = (scale!(_g8u_check(w), _g8u_check(v), α); w)
+VectorInterface.add(v::G8OopUnprojVec, w::G8OopUnprojVec, α::Number, β::Number) = _g8u_new(add(_g8u_check(v), _g8u_check(w), α, β))
+VectorInterface.add!(v::G8OopUnprojVec, w::G8OopUnprojVec, α::Number, β::Number) = (add!(_g8u_check(v), _g8u_check(w), α, β); v)
+VectorInterface.add!!(v::G8OopUnprojVec, w::G8OopUnprojVec, α::Number, β::Number) = (add!(_g8u_check(v), _g8u_check(w), α, β); v)
+VectorInterface.inner(v::G8OopUnprojVec, w::G8OopUnprojVec) = inner(_g8u_check(v), _g8u_check(w))
+VectorInterface.norm(v::G8OopUnprojVec) = norm(_g8u_check(v))
+function KrylovKit.unproject!!(
+        y::G8OopUnprojVec, b::KrylovKit.Basis, x::AbstractVector,
+        α::Number = true, β::Number = false, r = Base.OneTo(length(b))
+    )
+    length(x) == length(r) || throw(DimensionMismatch())
+    _G8_UNPROJ_CALLS[] += 1
+    out = β == 0 ? zeros(promote_type(eltype(y.data), eltype(x), typeof(α)), length(_g8u_check(y))) :
+        scale(_g8u_check(y), β)
+    @inbounds for (i, ri) in enumerate(r)
+        add!(out, _g8u_check(b[ri]), α * x[i])
+    end
+    return _g8u_new(out)
+end
+_collect_generic_ids!(ids, v::G8OopUnprojVec) = push!(ids, v.id)
+
+# Custom op for expintegrator aliasing test: supports `_apply_inplace!`, records if called on `target`.
+struct G8AliasExpOp{M, F, G}
+    A::M
+    on_apply::F
+    on_inplace::G
+    target::Base.RefValue{Any}
+    inplace_calls::Base.RefValue{Int}
+    inplace_on_target::Base.RefValue{Int}
+    clobbered::Base.RefValue{Bool}
+end
+(op::G8AliasExpOp)(v::CountingVec) = op.on_apply(op, v)
+KrylovKit._supports_inplace_apply(::G8AliasExpOp, ::CountingVec) = true
+function KrylovKit._apply_inplace!(y::CountingVec, op::G8AliasExpOp, x::CountingVec)
+    y === x && error("Aliasing hazard: _apply_inplace! called with y === x")
+    op.inplace_calls[] += 1
+    if op.target[] !== nothing && y === op.target[]
+        op.inplace_on_target[] += 1
+        op.clobbered[] = true
+    end
+    res = op.on_inplace(op, y, x)
+    res !== nothing && return res
+    mul!(_cv_check(y), op.A, _cv_check(x))
+    return y
+end
+
+@testset "G8: BiArnoldi unproject!! OOP release and expintegrator alias guard" begin
+    prev_nt = KrylovKit.get_num_threads()
+    KrylovKit.disable_threads()
+    _CV_TRACKING[] = true
+    try
+        # 1. bieigsolve with vector whose unproject!! always returns a fresh buffer:
+        #    eager=true forces both L < krylovdim (expansion) and L == krylovdim (restart) unproject!!.
+        m_b = 12
+        A_bi = [i == j ? Float64(i) : Float64(((i * 7 + j * 13) % 19) - 9) / Float64(10 * (abs(i - j) + 1)) for i in 1:m_b, j in 1:m_b]
+        v0_raw = [Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m_b]
+        w0_raw = [Float64(((i * 11 + 10) % 17) - 8) / 5.0 for i in 1:m_b]
+        vals_ref, _, (iv_ref, _) = bieigsolve(A_bi, v0_raw, w0_raw, 2, :LR, BiArnoldi(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, eager = true, verbosity = SILENT_LEVEL))
+        @test iv_ref.converged >= 2 && iv_ref.numiter > 1
+
+        @lock _CV_LOCK empty!(_G8_UNPROJ_REGISTRY)
+        _G8_UNPROJ_CALLS[] = 0
+        _G8_UNPROJ_NEXT_ID[] = 0
+        v0_u = _g8u_new(copy(v0_raw))
+        w0_u = _g8u_new(copy(w0_raw))
+        f_bi_u = (v, ::Val{C}) where {C} = _g8u_new((C ? A_bi' : A_bi) * _g8u_check(v))
+        vals_u, (rv_u, lv_u), (iv_u, iw_u) = bieigsolve(
+            f_bi_u, v0_u, w0_u, 2, :LR,
+            BiArnoldi(; krylovdim = 5, maxiter = 25, tol = 1.0e-9, eager = true, verbosity = SILENT_LEVEL),
+        )
+        @test iv_u.converged >= 2 && iv_u.numiter > 1
+        @test _G8_UNPROJ_CALLS[] >= 2 * (iv_u.numiter + 1)
+        @test vals_u ≈ vals_ref atol = 1.0e-7
+        @test _assert_reg_safety(_G8_UNPROJ_REGISTRY, (v0_u, w0_u), (rv_u, lv_u, iv_u.residual, iw_u.residual)) > 0
+        @test _count_leaked(_G8_UNPROJ_REGISTRY, (v0_u, w0_u), (rv_u, lv_u, iv_u.residual, iw_u.residual)) == 0
+        @lock _CV_LOCK empty!(_G8_UNPROJ_REGISTRY)
+
+        # 2a. expintegrator (p = 3): force w[2] === w[4] entering restart so at j = 1,
+        #     w_old (= w[2]) aliases w[4] (k > j + 1) and must fall back to apply(A, wj)
+        #     without clobbering w[4].
+        #     Calls with krylovdim = 2: 1=Au0(w[2]), 2=w[3], 3=w[4], 4=init(w[4]), 5=expand.
+        m_e = 6
+        A_e = [i == j ? Float64(-i) : 0.08 / Float64(abs(i - j) + 1) for i in 1:m_e, j in 1:m_e]
+        u0_e = [sin(0.3 * i) for i in 1:m_e]
+        u1_e = [cos(0.4 * i) for i in 1:m_e]
+        u2_e = [sin(0.5 * i) + 0.1 for i in 1:m_e]
+        u3_e = [cos(0.6 * i) - 0.1 for i in 1:m_e]
+        _cv_reset!()
+        calls_fwd = Ref(0)
+        target_fwd = Ref{Any}(nothing)
+        snap_fwd = Ref{Union{Nothing, Vector{Float64}}}(nothing)
+        saw_restart_fwd = Ref(false)
+        fwd_inplace_before_fallback = Ref(-1)
+        fwd_w4_intact_at_j3 = Ref(false)
+        op_fwd = G8AliasExpOp(
+            A_e,
+            (op, v) -> begin
+                calls_fwd[] += 1
+                c = calls_fwd[]
+                if c == 1
+                    out = _cv_new(A_e * _cv_check(v))
+                    target_fwd[] = out
+                    return out
+                elseif c == 3 && target_fwd[] !== nothing
+                    # Init j = 3: return w[2] so w[4] === w[2].
+                    t = target_fwd[]
+                    mul!(_cv_check(t), A_e, _cv_check(v))
+                    return t
+                elseif c == 6 && target_fwd[] !== nothing
+                    # Restart j = 1 fallback apply(A, w[1]): guard skipped _apply_inplace! on w[2] === w[4].
+                    saw_restart_fwd[] = true
+                    fwd_inplace_before_fallback[] = op.inplace_on_target[]
+                    snap_fwd[] = copy(_cv_check(target_fwd[]))
+                    return _cv_new(A_e * _cv_check(v))
+                end
+                return _cv_new(A_e * _cv_check(v))
+            end,
+            (op, y, x) -> begin
+                if saw_restart_fwd[] && !fwd_w4_intact_at_j3[] && y === target_fwd[]
+                    # j = 3 is now free to overwrite w[4]; verify j = 1 did not clobber it beforehand.
+                    fwd_w4_intact_at_j3[] = (_cv_check(y) == snap_fwd[])
+                end
+                return nothing
+            end,
+            target_fwd, Ref(0), Ref(0), Ref(false),
+        )
+        cu_fwd = (_cv_new(copy(u0_e)), _cv_new(copy(u1_e)), _cv_new(copy(u2_e)), _cv_new(copy(u3_e)))
+        sol_fwd, inf_fwd = expintegrator(op_fwd, 0.5, cu_fwd, Arnoldi(; krylovdim = 2, maxiter = 3, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test inf_fwd.numiter >= 2
+        @test saw_restart_fwd[]
+        @test fwd_inplace_before_fallback[] == 0
+        @test fwd_w4_intact_at_j3[]
+        @test _assert_safety(cu_fwd, (sol_fwd,)) >= 0
+
+        # 2b. expintegrator (p = 3): on restart j = 1, _apply_inplace! returns w[4] so w[2] === w[4];
+        #     then at j = 3, w_old (= w[4]) aliases w[2] (k < j + 1) and must fall back to apply(A, wj)
+        #     without clobbering w[2]. At j = 2 (op.inplace_calls[] == 2), x === w[2] === target_bwd[]
+        #     holds the exact post-(j=1) value.
+        _cv_reset!()
+        calls_bwd = Ref(0)
+        target_bwd = Ref{Any}(nothing)
+        snap_bwd = Ref{Union{Nothing, Vector{Float64}}}(nothing)
+        aliased_bwd = Ref(false)
+        saw_j3_bwd = Ref(false)
+        bwd_inplace_at_j3 = Ref(-1)
+        op_bwd = G8AliasExpOp(
+            A_e,
+            (op, v) -> begin
+                calls_bwd[] += 1
+                out = _cv_new(A_e * _cv_check(v))
+                if calls_bwd[] == 3
+                    target_bwd[] = out
+                elseif aliased_bwd[] && !saw_j3_bwd[] && target_bwd[] !== nothing
+                    saw_j3_bwd[] = true
+                    bwd_inplace_at_j3[] = op.inplace_on_target[]
+                    @test _cv_check(target_bwd[]) == snap_bwd[]
+                end
+                return out
+            end,
+            (op, y, x) -> begin
+                if op.inplace_calls[] == 1 && target_bwd[] !== nothing
+                    aliased_bwd[] = true
+                    t = target_bwd[]
+                    mul!(_cv_check(t), op.A, _cv_check(x))
+                    return t
+                elseif op.inplace_calls[] == 2 && aliased_bwd[] && target_bwd[] !== nothing
+                    # Restart j = 2: x is w[2] === target_bwd[] with its post-(j=1) value.
+                    @test x === target_bwd[]
+                    snap_bwd[] = copy(_cv_check(x))
+                    return nothing
+                end
+                return nothing
+            end,
+            target_bwd, Ref(0), Ref(0), Ref(false),
+        )
+        cu_bwd = (_cv_new(copy(u0_e)), _cv_new(copy(u1_e)), _cv_new(copy(u2_e)), _cv_new(copy(u3_e)))
+        sol_bwd, inf_bwd = expintegrator(op_bwd, 0.5, cu_bwd, Arnoldi(; krylovdim = 2, maxiter = 3, tol = 1.0e-12, verbosity = SILENT_LEVEL))
+        @test inf_bwd.numiter >= 2
+        @test aliased_bwd[]
+        @test saw_j3_bwd[]
+        @test bwd_inplace_at_j3[] == 0
+        @test _assert_safety(cu_bwd, (sol_bwd,)) >= 0
+    finally
+        _CV_TRACKING[] = false
+        _cv_reset!()
+        @lock _CV_LOCK empty!(_G8_UNPROJ_REGISTRY)
+        KrylovKit.set_num_threads(prev_nt)
+    end
+end
