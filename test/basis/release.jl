@@ -2120,7 +2120,7 @@ end
             @test inf_s.converged >= 2 && inf_o.converged >= 2
             @test vals_s[1:2] ≈ vals_o[1:2] atol = 1.0e-8
         end
-        # Direct CGS2 recurrence on StridedBasis reuses hbuf (no extra Vector{Float64} alloc vs MGS2)
+        # Direct CGS2 recurrence on StridedBasis reuses hbuf (no extra Vector{Float64} alloc vs ClassicalGramSchmidt)
         sb_gy = allocate_basis(StridedBasisSpec(), zeros(Float64, ms), 16)
         for j in 1:8
             push!(sb_gy, [i == j ? 1.0 : 0.0 for i in 1:ms])
@@ -2138,22 +2138,35 @@ end
         A_1 = [2.0 0.0; 0.0 2.0]
         b_h1 = _csv_new([2.0, 2.0])
         x0_h1 = _csv_new([0.0, 0.0])
+        pre_h1 = @lock _CV_LOCK Set(keys(_CSV_REGISTRY))
         h1_calls = Ref(0)
+        h1_s_tmp_old_id = Ref(0)
         f_h1 = v -> begin
             h1_calls[] += 1
             # Call 1: init y0; Call 2: v = A*p (gives s = 0, triggers half-step check!);
-            # Call 3: Axh returns perturbed value so normr_act >= tol and line 101 runs
+            # Call 3: Axh (immediately after `s_tmp = scale(b, one(T))`) returns perturbed
+            # value so normr_act >= tol and line 101 retry runs.
+            if h1_calls[] == 3
+                h1_s_tmp_old_id[] = _CV_NEXT_ID[]
+            end
             out = A_1 * _csv_check(v)
             h1_calls[] == 3 && (out[1] += 1.0e-3)
             _csv_new(out)
         end
         sol_h1, inf_h1 = linsolve(f_h1, b_h1, x0_h1, BiCGStab(; maxiter = 10, tol = 1.0e-6, verbosity = SILENT_LEVEL))
         @test inf_h1.converged == 1
+        @test h1_calls[] >= 4
+        @test inf_h1.numops >= 4
+        @test h1_s_tmp_old_id[] > 0
+        @test !(h1_s_tmp_old_id[] in pre_h1)
         @test _assert_reg_safety(_CSV_REGISTRY, (b_h1, x0_h1), (sol_h1, inf_h1.residual)) > 0
-        # Verify half-step `s_tmp_old` (id after b_h1,x0_h1,y0,r,x,r_shadow,p,v,s,xhalf) was released.
-        # Full-loop OOP `scale!!`/`add!!` leaks are outside G6 scope (only half-step `s_tmp` was fixed).
-        @test any(w -> w.released, values(_CSV_REGISTRY))
-        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        # Verify the exact half-step `s_tmp_old` allocated at `s_tmp = scale(b, one(T))` was released.
+        @lock _CV_LOCK begin
+            @test haskey(_CSV_REGISTRY, h1_s_tmp_old_id[])
+            @test _CSV_REGISTRY[h1_s_tmp_old_id[]].released
+            @test _CSV_REGISTRY[h1_s_tmp_old_id[]].release_count == 1
+            empty!(_CSV_REGISTRY)
+        end
 
         # In-place CountingVec half-step where Axh aliases input xhalf (must not release xhalf)
         _cv_reset!()
@@ -2168,26 +2181,67 @@ end
             _cv_new(A_1 * _cv_check(v))
         end
         sol_ha, inf_ha = linsolve(f_ha, b_ha, x0_ha, BiCGStab(; maxiter = 10, tol = 1.0e-6, verbosity = SILENT_LEVEL))
-        @test !b_ha.released && !x0_ha.released && !sol_ha.released && !inf_ha.residual.released
-        @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
+        @test ha_calls[] >= 3
+        @test _assert_safety((b_ha, x0_ha), (sol_ha, inf_ha.residual)) > 0
 
         # Loop half-step (numiter >= 2): force norm(s) < tol on iter 2 via perturbed v, then non-converged normr_act
         @lock _CV_LOCK empty!(_CSV_REGISTRY)
         A_2 = [3.0 0.5 0.0; 0.2 4.0 0.1; 0.0 0.3 5.0]
         b_h2 = _csv_new([1.0, 2.0, 3.0])
         x0_h2 = _csv_new(zeros(3))
+        pre_h2 = @lock _CV_LOCK Set(keys(_CSV_REGISTRY))
         h2_calls = Ref(0)
+        h2_r_before = Ref{Vector{Float64}}(Float64[])
+        h2_r_shadow = Ref{Vector{Float64}}(Float64[])
+        h2_s_tmp_old_id = Ref(0)
+        # Track the exact iter-1 residual `r = s - ω*t` so call 4 (v = A*p on iter 2) can
+        # return a vector making `s = r - α*v == 0`, entering the iter-2 half-step check!
         f_h2 = v -> begin
             h2_calls[] += 1
-            out = A_2 * _csv_check(v)
-            if h2_calls[] == 5 # iter 2 Axh check: force false convergence retry
-                out .+= 1.0e-2
+            # Call 1: y0 = A*x0; Call 2: v1 = A*p1; Call 3: t1 = A*s1;
+            # Call 4: v2 = A*p2 (perturb so v2 ∝ r1 => α = ρ/σ makes s2 = r1 - α*v2 = 0);
+            # Call 5: Axh2 (immediately after `s_tmp = scale(b, one(T))`) perturbed so normr_act >= tol.
+            if h2_calls[] == 1
+                h2_r_shadow[] = copy(b_h2.data)
+                return _csv_new(A_2 * _csv_check(v))
+            elseif h2_calls[] == 2
+                v1 = A_2 * _csv_check(v)
+                r0 = b_h2.data
+                ρ0 = dot(h2_r_shadow[], r0)
+                α0 = ρ0 / dot(h2_r_shadow[], v1)
+                h2_r_before[] = r0 .- α0 .* v1 # s1 saved temporarily
+                return _csv_new(v1)
+            elseif h2_calls[] == 3
+                s1 = h2_r_before[]
+                t1 = A_2 * _csv_check(v)
+                ω1 = dot(t1, s1) / dot(t1, t1)
+                h2_r_before[] = s1 .- ω1 .* t1 # exact r1 entering iter 2
+                return _csv_new(t1)
+            elseif h2_calls[] == 4
+                _csv_check(v)
+                # Return exact r1 so s2 = r1 - (ρ/⟨r_shadow, r1⟩)*r1 = r1 - r1 = 0
+                return _csv_new(copy(h2_r_before[]))
+            elseif h2_calls[] == 5
+                h2_s_tmp_old_id[] = _CV_NEXT_ID[]
+                out = A_2 * _csv_check(v)
+                out[1] += 1.0e-2
+                return _csv_new(out)
             end
-            _csv_new(out)
+            _csv_new(A_2 * _csv_check(v))
         end
         sol_h2, inf_h2 = linsolve(f_h2, b_h2, x0_h2, BiCGStab(; maxiter = 15, tol = 1.0e-6, verbosity = SILENT_LEVEL))
+        @test h2_calls[] >= 6
+        @test inf_h2.numops >= 6
+        @test inf_h2.numiter >= 2
+        @test h2_s_tmp_old_id[] > 0
+        @test !(h2_s_tmp_old_id[] in pre_h2)
         @test _assert_reg_safety(_CSV_REGISTRY, (b_h2, x0_h2), (sol_h2, inf_h2.residual)) > 0
-        @lock _CV_LOCK empty!(_CSV_REGISTRY)
+        @lock _CV_LOCK begin
+            @test haskey(_CSV_REGISTRY, h2_s_tmp_old_id[])
+            @test _CSV_REGISTRY[h2_s_tmp_old_id[]].released
+            @test _CSV_REGISTRY[h2_s_tmp_old_id[]].release_count == 1
+            empty!(_CSV_REGISTRY)
+        end
 
         # 3. bieigsolve with copy-in basis forcing restarts (in-place & OOP reallocating scale!!)
         m_b = 12
@@ -2238,6 +2292,7 @@ end
         A_g = [i == j ? 1.0e-3 * Float64(10 + i) : 1.0e-4 * Float64(i + j) / Float64(m_g) for i in 1:m_g, j in 1:m_g]
         B_g = [i == j ? Float64(5 + (i % 3)) : 0.1 / Float64(abs(i - j) + 1) for i in 1:m_g, j in 1:m_g]
         saved_bv = Ref{Any}(nothing)
+        saved_bv_in_BV = Ref(false)
         ga_calls = Ref(0)
         gb_calls = Ref(0)
         bv_live_after_post = Ref(false)
@@ -2254,12 +2309,19 @@ end
         fB_alias = v -> begin
             gb_calls[] += 1
             out = _cv_new(B_g * _cv_check(v))
-            gb_calls[] == 4 && (saved_bv[] = out)
+            if gb_calls[] == 4
+                saved_bv[] = out
+            elseif gb_calls[] == 7 && saved_bv[] !== nothing
+                # Confirm saved_bv was kept live across restart into BV[1] right at call 7
+                saved_bv_in_BV[] = !saved_bv[].released
+            end
             out
         end
         xg_al = _cv_new([Float64(((i * 11 + 3) % 17) - 8) / 5.0 for i in 1:m_g])
         _, vecs_al, inf_al = geneigsolve((fA_alias, fB_alias), xg_al, 1, :SR, GolubYe(; krylovdim = 3, maxiter = 3, tol = 1.0e-12, verbosity = SILENT_LEVEL))
         @test ga_calls[] >= 8
+        @test saved_bv[] !== nothing
+        @test saved_bv_in_BV[]
         @test bv_live_after_post[]
         @test !xg_al.released
         @test all(v -> v.release_count <= 1, values(_CV_REGISTRY))
@@ -2281,6 +2343,7 @@ end
         pre_ei = @lock _CV_LOCK Set(keys(_CSV_REGISTRY))
         sol_ei_csv, inf_ei_csv = expintegrator(v -> _csv_new(A_e * _csv_check(v)), 0.25, (c0, c1, c2), Arnoldi(; krylovdim = 4, maxiter = 30, tol = 1.0e-8, verbosity = SILENT_LEVEL))
         @test inf_ei_csv.converged == 1
+        @test inf_ei_csv.numiter > 1
         @test sol_ei_csv.data ≈ sol_ei_ref atol = 1.0e-7
         @test _assert_reg_safety(_CSV_REGISTRY, (c0, c1, c2), (sol_ei_csv,)) > 0
         # Verify the initial w_prev/w_old buffers overwritten by add!! in expintegrator are released:
