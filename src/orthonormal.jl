@@ -582,19 +582,37 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
                 orig_ro = copy(b2)
                 orig = orig_ro
                 orig_released = false
-                release_lock = ReentrantLock()
-                let orig_ro = orig_ro, release_lock = release_lock
+                # `is_threadsafe_basis` only guarantees concurrent `getindex`; no `release!` or
+                # pool write may run while worker tasks execute arithmetic. A column stops at its
+                # first allocating `scale!!`/`add!!` (so the only superseded vector is still
+                # `orig_ro[j]`) and records its next row in `resume_row[j]`; such columns are
+                # finished serially after `@sync`, releasing intermediates eagerly there.
+                resume_row = Vector{Int}(undef, n)
+                let orig_ro = orig_ro, resume_row = resume_row
                     @sync for J in splitrange(1:n, get_num_threads())
                         Threads.@spawn for j in $J
-                            v_cur = scale!!(b2[j], b[1], U[1, j])
+                            v_cur = scale!!(orig_ro[j], b[1], U[1, j])
                             b2[j] = v_cur
-                            for i in 2:m
-                                v_prev = v_cur
-                                v_cur = add!!(v_prev, b[i], U[i, j])
-                                b2[j] = v_cur
-                                if v_cur !== v_prev && v_prev !== orig_ro[j]
-                                    @lock release_lock release!(v_prev)
+                            i = 2
+                            if v_cur === orig_ro[j]
+                                while i <= m
+                                    v_cur = add!!(v_cur, b[i], U[i, j])
+                                    b2[j] = v_cur
+                                    i += 1
+                                    v_cur === orig_ro[j] || break
                                 end
+                            end
+                            resume_row[j] = i
+                        end
+                    end
+                    for j in 1:n
+                        v_cur = b2[j]
+                        for i in resume_row[j]:m
+                            v_prev = v_cur
+                            v_cur = add!!(v_prev, b[i], U[i, j])
+                            b2[j] = v_cur
+                            if v_cur !== v_prev && v_prev !== orig_ro[j]
+                                release!(v_prev)
                             end
                         end
                     end

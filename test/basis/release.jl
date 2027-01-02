@@ -2648,23 +2648,53 @@ struct _G9BoomMat <: AbstractMatrix{Float64} end
 Base.size(::_G9BoomMat) = (4, 3)
 Base.getindex(::_G9BoomMat, i::Int, j::Int) = (i == 2 && j == 2) ? error("boom") : Float64(i == j)
 
-# Out-of-place tracking vector that detects any concurrent release! calls via atomics
+# Tracking vector sharing one "arena" between allocation (`_g9t_new`) and `release!`: any
+# temporal overlap of an allocation with a release (on any task) or of two releases is
+# detected via seq-cst atomics (each side increments its counter before checking the other).
+# `_G9_THR_INPLACE_BUDGET[] == 0` is pure out-of-place; `k > 0` makes `scale!!(w, v, α)` and the
+# first `k` `add!!` calls on each vector in place, allocating afterwards (mixed mid-column).
 mutable struct _G9ThrOopVec{T <: Number}
     id::Int
     data::Vector{T}
     released::Bool
     release_count::Threads.Atomic{Int}
+    nadds::Int
 end
 const _G9_THR_REGISTRY = Dict{Int, _G9ThrOopVec}()
 const _G9_THR_ACTIVE = Threads.Atomic{Int}(0)
 const _G9_THR_PEAK = Threads.Atomic{Int}(0)
 const _G9_THR_RELEASES = Threads.Atomic{Int}(0)
+const _G9_THR_ALLOC_ACTIVE = Threads.Atomic{Int}(0)
+const _G9_THR_OVERLAPS = Threads.Atomic{Int}(0)
+const _G9_THR_ARITH_TASKS = Set{UInt}() # guarded by _CV_LOCK
+const _G9_THR_INPLACE_BUDGET = Ref(0)
+function _g9t_reset!()
+    @lock _CV_LOCK begin
+        empty!(_G9_THR_REGISTRY)
+        empty!(_G9_THR_ARITH_TASKS)
+    end
+    _G9_THR_ACTIVE[] = 0
+    _G9_THR_PEAK[] = 0
+    _G9_THR_RELEASES[] = 0
+    _G9_THR_ALLOC_ACTIVE[] = 0
+    _G9_THR_OVERLAPS[] = 0
+    return nothing
+end
+_g9t_note_task() = (@lock _CV_LOCK push!(_G9_THR_ARITH_TASKS, objectid(current_task())); nothing)
 function _g9t_new(data::Vector{T}) where {T <: Number}
-    return @lock _CV_LOCK begin
-        id = (_CV_NEXT_ID[] += 1)
-        v = _G9ThrOopVec{T}(id, data, false, Threads.Atomic{Int}(0))
-        _CV_TRACKING[] && (_G9_THR_REGISTRY[id] = v)
-        v
+    Threads.atomic_add!(_G9_THR_ALLOC_ACTIVE, 1)
+    try
+        _G9_THR_ACTIVE[] > 0 && Threads.atomic_add!(_G9_THR_OVERLAPS, 1)
+        yield()
+        _G9_THR_ACTIVE[] > 0 && Threads.atomic_add!(_G9_THR_OVERLAPS, 1)
+        return @lock _CV_LOCK begin
+            id = (_CV_NEXT_ID[] += 1)
+            v = _G9ThrOopVec{T}(id, data, false, Threads.Atomic{Int}(0), 0)
+            _CV_TRACKING[] && (_G9_THR_REGISTRY[id] = v)
+            v
+        end
+    finally
+        Threads.atomic_sub!(_G9_THR_ALLOC_ACTIVE, 1)
     end
 end
 _g9t_check(v::_G9ThrOopVec) = v.released ? error("Use-after-release on _G9ThrOopVec(id=$(v.id))") : v.data
@@ -2677,7 +2707,9 @@ function KrylovKit.release!(v::_G9ThrOopVec)
     end
     Threads.atomic_add!(_G9_THR_RELEASES, 1)
     try
+        _G9_THR_ALLOC_ACTIVE[] > 0 && Threads.atomic_add!(_G9_THR_OVERLAPS, 1)
         yield()
+        _G9_THR_ALLOC_ACTIVE[] > 0 && Threads.atomic_add!(_G9_THR_OVERLAPS, 1)
         rc = Threads.atomic_add!(v.release_count, 1) + 1
         if rc == 1
             v.released = true
@@ -2693,9 +2725,27 @@ VectorInterface.zerovector(v::_G9ThrOopVec, ::Type{S}) where {S <: Number} = _g9
 VectorInterface.zerovector!!(v::_G9ThrOopVec) = _g9t_new(zeros(eltype(v.data), length(_g9t_check(v))))
 VectorInterface.scale(v::_G9ThrOopVec, α::Number) = _g9t_new(scale(_g9t_check(v), α))
 VectorInterface.scale!!(v::_G9ThrOopVec, α::Number) = _g9t_new(scale(_g9t_check(v), α))
-VectorInterface.scale!!(w::_G9ThrOopVec, v::_G9ThrOopVec, α::Number) = (_g9t_check(w); _g9t_new(scale(_g9t_check(v), α)))
+function VectorInterface.scale!!(w::_G9ThrOopVec, v::_G9ThrOopVec, α::Number)
+    _g9t_note_task()
+    wd = _g9t_check(w)
+    if _G9_THR_INPLACE_BUDGET[] > 0
+        scale!(wd, _g9t_check(v), α)
+        w.nadds = 0
+        return w
+    end
+    return _g9t_new(scale(_g9t_check(v), α))
+end
 VectorInterface.add(v::_G9ThrOopVec, w::_G9ThrOopVec, α::Number, β::Number) = _g9t_new(add(_g9t_check(v), _g9t_check(w), α, β))
-VectorInterface.add!!(v::_G9ThrOopVec, w::_G9ThrOopVec, α::Number, β::Number) = _g9t_new(add(_g9t_check(v), _g9t_check(w), α, β))
+function VectorInterface.add!!(v::_G9ThrOopVec, w::_G9ThrOopVec, α::Number, β::Number)
+    _g9t_note_task()
+    vd = _g9t_check(v)
+    if v.nadds < _G9_THR_INPLACE_BUDGET[]
+        add!(vd, _g9t_check(w), α, β)
+        v.nadds += 1
+        return v
+    end
+    return _g9t_new(add(vd, _g9t_check(w), α, β))
+end
 VectorInterface.inner(v::_G9ThrOopVec, w::_G9ThrOopVec) = inner(_g9t_check(v), _g9t_check(w))
 VectorInterface.norm(v::_G9ThrOopVec) = norm(_g9t_check(v))
 _collect_generic_ids!(ids, v::_G9ThrOopVec) = push!(ids, v.id)
@@ -2900,43 +2950,67 @@ _cib_dup(x::_G9AliasUV) = _G9AliasUV(_cib_dup(x.inner))
     end
 end
 
-@testset "G9 threaded OOP _basistransform_generic! serializes release! and cleans up on throw" begin
+# Throws inside the threaded phase (row 1 of column 2) rather than in the serial resume.
+struct _G9BoomRow1Mat <: AbstractMatrix{Float64} end
+Base.size(::_G9BoomRow1Mat) = (4, 3)
+Base.getindex(::_G9BoomRow1Mat, i::Int, j::Int) = (i == 1 && j == 2) ? error("boom") : Float64(i == j)
+
+@testset "G9 threaded OOP _basistransform_generic! never releases during threaded arithmetic" begin
     if Threads.nthreads() > 1
         prev_nt = KrylovKit.get_num_threads()
         KrylovKit.set_num_threads(min(4, Threads.nthreads()))
         _CV_TRACKING[] = true
         try
-            # Normal threaded OOP path (n = 6 > 1, m = 6)
-            @lock _CV_LOCK empty!(_G9_THR_REGISTRY)
-            _G9_THR_ACTIVE[] = 0
-            _G9_THR_PEAK[] = 0
-            _G9_THR_RELEASES[] = 0
-            b_thr = OrthonormalBasis([_g9t_new(Float64[i == j for i in 1:6]) for j in 1:6])
-            U_thr = Matrix(qr(randn(6, 6)).Q)
-            KrylovKit._basistransform_generic!(b_thr, U_thr, nothing, 0)
-            @test _G9_THR_RELEASES[] > 0
-            @test _G9_THR_PEAK[] == 1
-            @test all(v -> v.release_count[] <= 1, values(_G9_THR_REGISTRY))
-            @test _count_leaked(_G9_THR_REGISTRY, (), (b_thr.basis,)) == 0
-            foreach(release!, b_thr.basis)
-            @test _count_leaked(_G9_THR_REGISTRY, (), ()) == 0
+            # Normal threaded path (n = 6 > 1, m = 6): pure OOP, then mixed in-place/allocating
+            # (budget 1: row 3 allocates inside the worker, row 5 allocates in the serial resume).
+            for budget in (0, 1, 2)
+                _G9_THR_INPLACE_BUDGET[] = budget
+                _g9t_reset!()
+                V0 = [Float64(((i * 7 + j * 5) % 11) - 5) / 3.0 for i in 1:6, j in 1:6]
+                b_thr = OrthonormalBasis([_g9t_new(V0[:, j]) for j in 1:6])
+                bystander = _g9t_new(ones(6))
+                U_thr = Matrix(qr(randn(6, 6)).Q)
+                U_copy = copy(U_thr)
+                KrylovKit._basistransform_generic!(b_thr, U_thr, nothing, 0)
+                @test length(_G9_THR_ARITH_TASKS) >= 2 # arithmetic really ran on >= 2 tasks
+                @test _G9_THR_RELEASES[] > 0
+                @test _G9_THR_PEAK[] == 1
+                @test _G9_THR_OVERLAPS[] == 0
+                @test U_thr == U_copy
+                @test !bystander.released && bystander.release_count[] == 0 && bystander.data == ones(6)
+                @test all(j -> b_thr.basis[j].data ≈ V0 * U_thr[:, j], 1:6)
+                live = Set(v.id for v in b_thr.basis)
+                push!(live, bystander.id)
+                @test all(v -> (v.id in live) ? v.release_count[] == 0 : v.release_count[] == 1, values(_G9_THR_REGISTRY))
+                @test _count_leaked(_G9_THR_REGISTRY, (bystander,), (b_thr.basis,)) == 0
+                foreach(release!, b_thr.basis)
+                release!(bystander)
+                @test _count_leaked(_G9_THR_REGISTRY, (), ()) == 0
+            end
 
-            # Throwing threaded OOP path (_G9BoomMat: size (4, 3), throws at (2, 2))
-            @lock _CV_LOCK empty!(_G9_THR_REGISTRY)
-            _G9_THR_ACTIVE[] = 0
-            _G9_THR_PEAK[] = 0
-            _G9_THR_RELEASES[] = 0
-            b_boom = OrthonormalBasis([_g9t_new(Float64[i == j for i in 1:4]) for j in 1:4])
-            @test_throws CompositeException KrylovKit._basistransform_generic!(b_boom, _G9BoomMat(), nothing, 0)
-            @test _G9_THR_PEAK[] <= 1
-            @test all(v -> v.release_count[] <= 1, values(_G9_THR_REGISTRY))
-            @test all(v -> !v.released && v.release_count[] == 0, b_boom.basis)
-            @test _count_leaked(_G9_THR_REGISTRY, (), (b_boom.basis,)) == 0
-            foreach(release!, b_boom.basis)
-            @test _count_leaked(_G9_THR_REGISTRY, (), ()) == 0
+            # Throwing paths: (budget, matrix, expected exception). `_G9BoomMat` throws at (2, 2):
+            # in the serial resume for pure OOP (ErrorException), inside a worker for budget 1.
+            for (budget, Ub, E) in (
+                    (0, _G9BoomRow1Mat(), CompositeException), (1, _G9BoomRow1Mat(), CompositeException),
+                    (0, _G9BoomMat(), ErrorException), (1, _G9BoomMat(), CompositeException),
+                )
+                _G9_THR_INPLACE_BUDGET[] = budget
+                _g9t_reset!()
+                b_boom = OrthonormalBasis([_g9t_new(Float64[i == j for i in 1:4]) for j in 1:4])
+                @test_throws E KrylovKit._basistransform_generic!(b_boom, Ub, nothing, 0)
+                @test length(_G9_THR_ARITH_TASKS) >= 2
+                @test _G9_THR_PEAK[] <= 1
+                @test _G9_THR_OVERLAPS[] == 0
+                @test all(v -> v.release_count[] <= 1, values(_G9_THR_REGISTRY))
+                @test all(v -> !v.released && v.release_count[] == 0, b_boom.basis)
+                @test _count_leaked(_G9_THR_REGISTRY, (), (b_boom.basis,)) == 0
+                foreach(release!, b_boom.basis)
+                @test _count_leaked(_G9_THR_REGISTRY, (), ()) == 0
+            end
         finally
+            _G9_THR_INPLACE_BUDGET[] = 0
             _CV_TRACKING[] = false
-            @lock _CV_LOCK empty!(_G9_THR_REGISTRY)
+            _g9t_reset!()
             KrylovKit.set_num_threads(prev_nt)
         end
     else
