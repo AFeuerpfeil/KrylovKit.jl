@@ -201,7 +201,7 @@ function _svdsolve_loop!(iter, fact, howmany::Int, which::Selector, alg::GKL, kr
             B = rayleighquotient(fact) # Bidiagional (lower)
 
             if K < krylovdim
-                B = deepcopy(B)
+                B = Bidiagonal(copy(B.dv), copy(B.ev), B.uplo)
             end
             P, S, Q = bidiagsvd!(B, P, Q)
             if which == :SR
