@@ -127,6 +127,18 @@ function _exp_augmented(H::AbstractMatrix{T}, K::Int, p::Int) where {T <: Linear
     return expH
 end
 
+@inline function _exp_release_if_unaliased!(
+        x, u::Tuple, w::AbstractVector, max_w::Int, w₀, fact = nothing, extra = nothing
+    )
+    (x === w₀ || x === extra || _contains_id(x, u) || _vec_contains_ref_range(w, max_w, x)) &&
+        return nothing
+    if fact !== nothing && (x === residual(fact) || _basis_contains_ref(basis(fact), x))
+        return nothing
+    end
+    release!(x)
+    return nothing
+end
+
 function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     @assert !isempty(u)
     p = max(1, length(u) - 1)
@@ -185,7 +197,10 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
         end
         lfac = 1
         for l in 0:(length(u) - 1 - j)
-            w[j + 1] = add!!(w[j + 1], u[j + l + 1], (sgn * τ₀)^l / lfac)
+            w_prev = w[j + 1]
+            w_new = add!!(w_prev, u[j + l + 1], (sgn * τ₀)^l / lfac)
+            w[j + 1] = w_new
+            w_prev !== w_new && _exp_release_if_unaliased!(w_prev, u, w, j + 1, w₀)
             lfac *= l + 1
         end
     end
@@ -271,14 +286,25 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
             totalerr += ϵ
             jfac = 1
             for j in 1:(p - 1)
-                w₀ = add!!(w₀, w[j + 1], (sgn * Δτ)^j / jfac)
+                w_old = w₀
+                w₀ = add!!(w_old, w[j + 1], (sgn * Δτ)^j / jfac)
+                w[1] = w₀
+                w_old !== w₀ && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
                 jfac *= (j + 1)
             end
-            w[p + 1] = unproject!!(w[p + 1], basis(fact), view(expH, 1:K, K + p))
+            w_old = w[p + 1]
+            w_new = unproject!!(w_old, basis(fact), view(expH, 1:K, K + p))
+            w[p + 1] = w_new
+            w_old !== w_new && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
             # add first correction
-            w[p + 1] = add!!(w[p + 1], residual(fact), expH[K, K + p + 1])
-            w₀ = add!!(w₀, w[p + 1], β * (sgn * Δτ)^p)
+            w_old = w[p + 1]
+            w_new = add!!(w_old, residual(fact), expH[K, K + p + 1])
+            w[p + 1] = w_new
+            w_old !== w_new && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
+            w_old = w₀
+            w₀ = add!!(w_old, w[p + 1], β * (sgn * Δτ)^p)
             w[1] = w₀
+            w_old !== w₀ && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
 
             # increase time step for next iteration:
             if ω < γ
@@ -300,14 +326,25 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
                 totalerr += ϵ
                 jfac = 1
                 for j in 1:(p - 1)
-                    w₀ = add!!(w₀, w[j + 1], (sgn * (τ - τ₀))^j / jfac)
+                    w_old = w₀
+                    w₀ = add!!(w_old, w[j + 1], (sgn * (τ - τ₀))^j / jfac)
+                    w[1] = w₀
+                    w_old !== w₀ && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
                     jfac *= (j + 1)
                 end
-                w[p + 1] = unproject!!(w[p + 1], basis(fact), view(expH, 1:K, K + p))
+                w_old = w[p + 1]
+                w_new = unproject!!(w_old, basis(fact), view(expH, 1:K, K + p))
+                w[p + 1] = w_new
+                w_old !== w_new && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
                 # add first correction
-                w[p + 1] = add!!(w[p + 1], residual(fact), expH[K, K + p + 1])
-                w₀ = add!!(w₀, w[p + 1], β * (sgn * (τ - τ₀))^p)
+                w_old = w[p + 1]
+                w_new = add!!(w_old, residual(fact), expH[K, K + p + 1])
+                w[p + 1] = w_new
+                w_old !== w_new && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
+                w_old = w₀
+                w₀ = add!!(w_old, w[p + 1], β * (sgn * (τ - τ₀))^p)
                 w[1] = w₀
+                w_old !== w₀ && _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
                 τ₀ = τ
             end
         end
@@ -345,12 +382,16 @@ function _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p::Int, ::Type{T}, 
                 numops += 1
                 lfac = 1
                 for l in 0:(length(u) - 1 - j)
-                    w_new = add!!(w_new, u[j + l + 1], (sgn * τ₀)^l / lfac)
+                    w_prev = w_new
+                    w_new = add!!(w_prev, u[j + l + 1], (sgn * τ₀)^l / lfac)
+                    if w_prev !== w_new && w_prev !== w_old
+                        _exp_release_if_unaliased!(w_prev, u, w, p + 1, w₀, fact, w_new)
+                    end
                     lfac *= l + 1
                 end
                 w[j + 1] = w_new
-                if w_old !== w_new && w_old !== w₀ && w_old !== wj && !_contains_id(w_old, u)
-                    release!(w_old)
+                if w_old !== w_new && w_old !== wj
+                    _exp_release_if_unaliased!(w_old, u, w, p + 1, w₀, fact)
                 end
             end
             β = norm(w[p + 1])
