@@ -553,20 +553,6 @@ basistransform!(b::Basis, U::AbstractMatrix) = _basistransform_generic!(b, U, no
     return _basistransform_generic!(b, U, pool, pool_cap)
 end
 
-@inline function _release_deferred!(deferred)
-    deferred === nothing && return nothing
-    for c in eachindex(deferred)
-        dead = deferred[c]
-        if dead !== nothing
-            while !isempty(dead)
-                release!(pop!(dead))
-            end
-            deferred[c] = nothing
-        end
-    end
-    return nothing
-end
-
 function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap::Int) where {T} # U should be unitary or isometric
     m, n = size(U)
     m == length(b) || throw(DimensionMismatch())
@@ -591,41 +577,28 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
         orig = b2
         orig_released = true
         threaded_release_j = 1
-        deferred_ref = Ref{Union{Nothing, Vector{Union{Nothing, Vector{T}}}}}(nothing)
         try
             if is_threadsafe_basis(b) && get_num_threads() > 1 && n > 1
                 orig_ro = copy(b2)
                 orig = orig_ro
                 orig_released = false
-                chunks = splitrange(1:n, get_num_threads())
-                deferred = Vector{Union{Nothing, Vector{T}}}(undef, length(chunks))
-                fill!(deferred, nothing)
-                deferred_ref[] = deferred
-                let orig_ro = orig_ro, deferred = deferred
-                    @sync for (tidx, J) in enumerate(chunks)
-                        Threads.@spawn begin
-                            local_dead::Union{Nothing, Vector{T}} = nothing
-                            for j in $J
-                                v_cur = scale!!(b2[j], b[1], U[1, j])
+                release_lock = ReentrantLock()
+                let orig_ro = orig_ro, release_lock = release_lock
+                    @sync for J in splitrange(1:n, get_num_threads())
+                        Threads.@spawn for j in $J
+                            v_cur = scale!!(b2[j], b[1], U[1, j])
+                            b2[j] = v_cur
+                            for i in 2:m
+                                v_prev = v_cur
+                                v_cur = add!!(v_prev, b[i], U[i, j])
                                 b2[j] = v_cur
-                                for i in 2:m
-                                    v_prev = v_cur
-                                    v_cur = add!!(v_prev, b[i], U[i, j])
-                                    b2[j] = v_cur
-                                    if v_cur !== v_prev && v_prev !== orig_ro[j]
-                                        if local_dead === nothing
-                                            local_dead = T[]
-                                            deferred[$tidx] = local_dead
-                                        end
-                                        push!(local_dead, v_prev)
-                                    end
+                                if v_cur !== v_prev && v_prev !== orig_ro[j]
+                                    @lock release_lock release!(v_prev)
                                 end
                             end
                         end
                     end
                 end
-                _release_deferred!(deferred)
-                deferred_ref[] = nothing
                 for j in 1:n
                     threaded_release_j = j + 1
                     if b2[j] !== orig_ro[j]
@@ -668,7 +641,6 @@ function _basistransform_generic!(b::Basis{T}, U::AbstractMatrix, pool, pool_cap
                 end
             end
         catch
-            _release_deferred!(deferred_ref[])
             if !orig_released
                 for j in threaded_release_j:n
                     if b2[j] !== orig[j] && (copies || use_pool || !_basis_contains_ref(b, orig[j]))
