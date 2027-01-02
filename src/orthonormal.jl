@@ -452,12 +452,17 @@ It is the user's responsibility to make sure that the result is still an orthono
     # general case: using only vector operations, i.e. axpy! (similar to BLAS level 1)
     length(x) == length(r) || throw(DimensionMismatch())
     @inbounds for (i, ri) in enumerate(r)
-        if β == 1
-            b[ri] = add!!(b[ri], y, α * conj(x[i]))
+        old = b[ri]
+        new = if β == 1
+            add!!(old, y, α * conj(x[i]))
         elseif β == 0
-            b[ri] = scale!!(b[ri], y, α * conj(x[i]))
+            scale!!(old, y, α * conj(x[i]))
         else
-            b[ri] = add!!(b[ri], y, α * conj(x[i]), β)
+            add!!(old, y, α * conj(x[i]), β)
+        end
+        b[ri] = new
+        if b isa OrthonormalBasis && new !== old && old !== y && !_vec_contains_ref(b.basis, old)
+            release!(old)
         end
     end
     return b
