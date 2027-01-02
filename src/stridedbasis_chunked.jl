@@ -278,6 +278,7 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
                     Vc = view(ch, :, loc_r)
                     Vp_c = view(dVp, out_r, :)
                     mul!(W, Vc, Vp_c, one(S), ci == ci_lo ? false : one(S))
+                    _release_derived!(dVp, Vp_c)
                     _release_derived!(ch, Vc)
                 end
                 _release_small_mat!(dUbuf, dVp, vdU1, vdUv1)
@@ -340,6 +341,7 @@ function _basistransform_chunked!(b::StridedBasis{<:Any, S, M}, U::AbstractMatri
                 Vin = view(ch_in, :, 1:w_in)
                 Rblk = view(dR, in_glo:in_ghi, out_glo:out_ghi)
                 mul!(W, Vin, Rblk, one(S), ci_in == 1 ? false : one(S))
+                _release_derived!(dR, Rblk)
                 _release_derived!(ch_in, Vin)
             end
             Vout = view(ch_out, :, 1:w_out)
