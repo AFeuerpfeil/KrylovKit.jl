@@ -32,7 +32,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
     vold = v
     V = allocate_basis(alg.basis, v, krylovdim + 1)
     push!(V, v)
-    v_pushed = false
+    v_released = false
     BV = [bv]
     sizehint!(BV, krylovdim + 1)
 
@@ -52,7 +52,7 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
     end
     howmany′ = howmany
     return try
-        _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany, howmany′, which, alg, krylovdim, maxiter, tol, T, ρ, vold, v, v_pushed, bv, r, α, β, K, values, vectors, residuals, normresiduals, converged, numiter, numops)
+        _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany, howmany′, which, alg, krylovdim, maxiter, tol, T, ρ, vold, v, v_released, bv, r, α, β, K, values, vectors, residuals, normresiduals, converged, numiter, numops)
     finally
         # Keep only returned `vectors`/`residuals` and caller `x₀`.
         # For `OrthonormalBasis`, check per-entry aliasing. For copy-in bases
@@ -123,7 +123,10 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                 end
                 K += 1
                 HHA[K, K] = checkhermitian(inner(v, av))
-                _release_if_unaliased!(av, (v, bv, x₀))
+                if !_basis_contains_ref(V, av) && !_vec_contains_ref(BV, av) &&
+                        !_vec_contains_ref(vectors, av) && !_vec_contains_ref(residuals, av)
+                    _release_if_unaliased!(av, (v, bv, x₀, vold))
+                end
                 push!(V, v)
                 push!(BV, bv)
                 if copies_on_push(typeof(V)) &&
@@ -159,7 +162,10 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
                 end
                 K += 1
                 HHA[K, K] = checkhermitian(inner(v, av))
-                _release_if_unaliased!(av, (v, bv, x₀))
+                if !_basis_contains_ref(V, av) && !_vec_contains_ref(BV, av) &&
+                        !_vec_contains_ref(vectors, av) && !_vec_contains_ref(residuals, av)
+                    _release_if_unaliased!(av, (v, bv, x₀, vold))
+                end
                 push!(V, v)
                 push!(BV, bv)
                 if copies_on_push(typeof(V)) &&
@@ -402,7 +408,9 @@ function golubyerecurrence(f, ρ, V::Basis, β, orth::ClassicalGramSchmidt2)
     w = add!!(w, V[end - 1], -β)
     w = add!!(w, v, -α)
 
-    w, s = orthogonalize!!(w, V, ClassicalGramSchmidt())
+    S = promote_type(scalartype(w), scalartype(eltype(V)))
+    s = _cgs_orth_buf!(V, S, length(V))
+    w, s = orthogonalize!!(w, V, s, ClassicalGramSchmidt())
     α += s[end]
     β = norm(w)
     return w, α, β, bv
@@ -436,11 +444,15 @@ function golubyerecurrence(f, ρ, V::Basis, β, orth::ClassicalGramSchmidtIR)
     ab2 = abs2(α) + abs2(β)
     β = norm(w)
     nold = sqrt(abs2(β) + ab2)
-    while eps(one(β)) < β < orth.η * nold
-        nold = β
-        w, s = orthogonalize!!(w, V, ClassicalGramSchmidt())
-        α += s[end]
-        β = norm(w)
+    if eps(one(β)) < β < orth.η * nold
+        S = promote_type(scalartype(w), scalartype(eltype(V)))
+        s = _cgs_orth_buf!(V, S, length(V))
+        while eps(one(β)) < β < orth.η * nold
+            nold = β
+            w, s = orthogonalize!!(w, V, s, ClassicalGramSchmidt())
+            α += s[end]
+            β = norm(w)
+        end
     end
     return w, α, β, bv
 end
