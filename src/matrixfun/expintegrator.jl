@@ -139,6 +139,24 @@ end
     return nothing
 end
 
+@inline function _release_fact_keep_w!(state, keeps::Tuple, w::AbstractVector, max_w::Int)
+    bases = _fact_bases(state)
+    old_r = _fact_residual(state)
+    r_aliased = _any_basis_contains_ref(bases, old_r)
+    _release_bases!(bases)
+    if !r_aliased && !_contains_id(old_r, keeps)
+        keep_r = false
+        @inbounds for j in 2:max_w
+            if isassigned(w, j) && w[j] === old_r
+                keep_r = true
+                break
+            end
+        end
+        keep_r || release!(old_r)
+    end
+    return nothing
+end
+
 function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     @assert !isempty(u)
     p = max(1, length(u) - 1)
@@ -187,7 +205,9 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     if typeof(Au₀) === typeof(w₀) && !_contains_id(Au₀, u) && Au₀ !== w₀
         w[2] = Au₀
     else
-        w[2] = scale!!(zerovector(w₀), Au₀, one(T))
+        t_w = zerovector(w₀)
+        w[2] = scale!!(t_w, Au₀, one(T))
+        t_w !== w[2] && release!(t_w)
         _release_if_unaliased!(Au₀, (w[2], w₀, u...))
     end
     for j in 1:p
@@ -228,12 +248,11 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     return try
         _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
     finally
-        w_keeps = (w[1], u...)
         # Note: `w[2:p+1]` are assigned before entering `try`; guard with `isassigned`
         # defensively in case of partial initialization and deduplicate aliases so each
-        # vector is released at most once.
-        w_extra = Tuple(w[j] for j in 2:(p + 1) if isassigned(w, j))
-        _release_fact!(fact, (w_keeps..., w_extra...))
+        # vector is released at most once. Fast-path `p == 1` and avoid allocating a
+        # `Vector` + runtime-typed `Tuple`.
+        _release_fact_keep_w!(fact, (w[1], u...), w, p + 1)
         for j in 2:(p + 1)
             isassigned(w, j) || continue
             wj = w[j]
