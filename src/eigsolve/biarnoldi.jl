@@ -326,8 +326,18 @@ function _bischursolve_loop!(
             add!(view(H, :, L), M⁻¹Wᴴv, βv) # H̃ = H + (M \ (W' * v)) * h'
             add!(view(K, :, L), M⁻ᴴVᴴw, βw) # K̃ = K + (M' \ (V' * w)) * k'
 
-            rV = unproject!!(rV, V, M⁻¹Wᴴv, -1, 1) # ṽℓ₊₁
-            rW = unproject!!(rW, W, M⁻ᴴVᴴw, -1, 1) # w̃ℓ₊₁
+            rV_prev = rV
+            rV = unproject!!(rV_prev, V, M⁻¹Wᴴv, -1, 1) # ṽℓ₊₁
+            if rV_prev !== rV && rV_prev !== fact.VH.r &&
+                    !_basis_contains_ref(V, rV_prev) && !_basis_contains_ref(W, rV_prev)
+                _release_if_unaliased!(rV_prev, (rV, rW, fact.WK.r, v₀, w₀))
+            end
+            rW_prev = rW
+            rW = unproject!!(rW_prev, W, M⁻ᴴVᴴw, -1, 1) # w̃ℓ₊₁
+            if rW_prev !== rW && rW_prev !== fact.WK.r &&
+                    !_basis_contains_ref(W, rW_prev) && !_basis_contains_ref(V, rW_prev)
+                _release_if_unaliased!(rW_prev, (rW, rV, fact.VH.r, v₀, w₀))
+            end
 
             βrV = norm(rV) # || ṽℓ₊₁ ||
             βrW = norm(rW) # || w̃ℓ₊₁ ||
@@ -378,7 +388,7 @@ function _bischursolve_loop!(
             if L < krylovdim
                 rV_old, rW_old = residual(fact)
                 _release_if_unaliased!(rV, (rV_old, v₀, w₀))
-                _release_if_unaliased!(rW, (rW_old, v₀, w₀))
+                _release_if_unaliased!(rW, (rW_old, rV, v₀, w₀))
             end
         end
 
@@ -445,8 +455,18 @@ function _bischursolve_loop!(
             # Let's also recylce the Wᴴv and Vᴴw storage, which we don't need anymore
             QVQᴴv = mul!(Wᴴv, view(Q, :, 1:keep), VQᴴv)
             ZWZᴴw = mul!(Vᴴw, view(Z, :, 1:keep), WZᴴw)
-            rV = unproject!!(rV, V, QVQᴴv, -1, 1) # v̂ = ṽℓ₊₁ - V * Qₖ * VQᴴv
-            rW = unproject!!(rW, W, ZWZᴴw, -1, 1) # ŵ = w̃ℓ₊₁ - W * Zₖ * WZᴴw
+            rV_prev = rV
+            rV = unproject!!(rV_prev, V, QVQᴴv, -1, 1) # v̂ = ṽℓ₊₁ - V * Qₖ * VQᴴv
+            if rV_prev !== rV && rV_prev !== fact.VH.r &&
+                    !_basis_contains_ref(V, rV_prev) && !_basis_contains_ref(W, rV_prev)
+                _release_if_unaliased!(rV_prev, (rV, rW, fact.WK.r, v₀, w₀))
+            end
+            rW_prev = rW
+            rW = unproject!!(rW_prev, W, ZWZᴴw, -1, 1) # ŵ = w̃ℓ₊₁ - W * Zₖ * WZᴴw
+            if rW_prev !== rW && rW_prev !== fact.WK.r &&
+                    !_basis_contains_ref(W, rW_prev) && !_basis_contains_ref(V, rW_prev)
+                _release_if_unaliased!(rW_prev, (rW, rV, fact.VH.r, v₀, w₀))
+            end
 
             # normalize the new residuals and absorb norm in h and k
             βrV = norm(rV)
