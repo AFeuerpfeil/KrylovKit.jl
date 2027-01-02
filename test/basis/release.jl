@@ -2370,6 +2370,44 @@ end
             @test _CSV_REGISTRY[new_ei[5]].released
             empty!(_CSV_REGISTRY)
         end
+
+        # 6. expintegrator (p == 1, length(u) == 1) where operator on restart returns residual(fact)
+        #    with norm < η: finally must deduplicate aliased w[2] and fact residual (release_count <= 1).
+        _cv_reset!()
+        m_ea = 4
+        A_ea = [i == j ? Float64(-i) : 0.05 for i in 1:m_ea, j in 1:m_ea]
+        u0_ea = _cv_new([1.0, 0.5, -0.25, 0.1])
+        ea_calls = Ref(0)
+        # Make `apply(A, w)` return a fresh CountingVec matching `A_ea * w` normally, except on
+        # restart (after krylovdim=2 full step: call 1=Au0, 2=init, 3=expand, 4=restart apply) we
+        # capture `w_expand` (which becomes `fact.r` for in-place `CountingVec`). Then on call 4
+        # (restart `apply(A, w[1])`), zero its data so `β = norm(w[2]) < η` and return it so
+        # `w[2] === residual(fact)` when `expintegrator` exits via its `finally` block.
+        captured_r = Ref{Any}(nothing)
+        f_ea = v -> begin
+            ea_calls[] += 1
+            if ea_calls[] == 3
+                out = _cv_new(A_ea * _cv_check(v))
+                captured_r[] = out
+                return out
+            elseif ea_calls[] == 4 && captured_r[] !== nothing
+                r_vec = captured_r[]
+                fill!(_cv_check(r_vec), 0.0)
+                return r_vec
+            end
+            return _cv_new(A_ea * _cv_check(v))
+        end
+        sol_ea, inf_ea = expintegrator(
+            f_ea, 1.0, (u0_ea,),
+            Arnoldi(; krylovdim = 2, maxiter = 5, tol = 1.0e-12, verbosity = SILENT_LEVEL),
+        )
+        @test ea_calls[] == 4
+        @test inf_ea.converged == 1
+        @test captured_r[] !== nothing
+        @test captured_r[].release_count == 1
+        @test !u0_ea.released
+        @test u0_ea.release_count == 0
+        @test _assert_safety((u0_ea,), (sol_ea,)) >= 0
     finally
         _CV_TRACKING[] = false
         _cv_reset!()

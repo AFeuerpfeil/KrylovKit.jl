@@ -228,10 +228,16 @@ function expintegrator(A, t::Number, u::Tuple, alg::Union{Lanczos, Arnoldi})
     return try
         _expintegrator_loop!(A, u, w, w₀, iter, fact, HH, p, T, S, maxiter, krylovdim, η, totalerr, sgn, τ, Δτ, Δτmin, maxerr, totaltimestring, δ, γ, τ₀, β, numops, numiter, alg)
     finally
-        _release_fact!(fact, (w[1], u...))
+        w_keeps = (w[1], u...)
+        # Note: `w[2:p+1]` are assigned before entering `try`; guard with `isassigned`
+        # defensively in case of partial initialization and deduplicate aliases so each
+        # vector is released at most once.
+        w_extra = Tuple(w[j] for j in 2:(p + 1) if isassigned(w, j))
+        _release_fact!(fact, (w_keeps..., w_extra...))
         for j in 2:(p + 1)
+            isassigned(w, j) || continue
             wj = w[j]
-            if wj !== w[1] && !_contains_id(wj, u)
+            if wj !== w[1] && !_contains_id(wj, u) && !_vec_contains_ref_range(w, j - 1, wj)
                 release!(wj)
             end
         end
