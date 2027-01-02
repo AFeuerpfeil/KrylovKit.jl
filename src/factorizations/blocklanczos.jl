@@ -250,18 +250,22 @@ function expand!(
     Rcopy = copy(R)
 
     # Calculate the new basis and B
-    B, good_idx, is_drift = block_qr!(R, iter.qr_tol)
-    if is_drift # Prevent column subspace of R from drifting caused by an excessively small β in block_qr!
-        block_reorthogonalize!(R, V)
-        _, good_idx, is_drift = block_qr!(R, iter.qr_tol)
-        B = block_inner(R[good_idx], Rcopy) # Make sure R = XB
-    end
-    for i in eachindex(Rcopy.vec)
-        rc = Rcopy.vec[i]
-        if !_vec_contains_ref(R.vec, rc) && !_basis_contains_ref(V, rc) &&
-                !_vec_contains_ref(iter.x₀.vec, rc) && !_vec_contains_ref_range(Rcopy.vec, i - 1, rc) &&
-                !_vec_contains_ref_range(state.R.vec, bs, rc)
-            release!(rc)
+    B, good_idx, is_drift = try
+        B_local, good_idx_local, is_drift_local = block_qr!(R, iter.qr_tol)
+        if is_drift_local # Prevent column subspace of R from drifting caused by an excessively small β in block_qr!
+            block_reorthogonalize!(R, V)
+            _, good_idx_local, is_drift_local = block_qr!(R, iter.qr_tol)
+            B_local = block_inner(R[good_idx_local], Rcopy) # Make sure R = XB
+        end
+        (B_local, good_idx_local, is_drift_local)
+    finally
+        for i in eachindex(Rcopy.vec)
+            rc = Rcopy.vec[i]
+            if !_vec_contains_ref(R.vec, rc) && !_basis_contains_ref(V, rc) &&
+                    !_vec_contains_ref(iter.x₀.vec, rc) && !_vec_contains_ref_range(Rcopy.vec, i - 1, rc) &&
+                    !_vec_contains_ref_range(state.R.vec, bs, rc)
+                release!(rc)
+            end
         end
     end
 
