@@ -15,8 +15,12 @@ function geneigsolve(f, x₀, howmany::Int, which::Selector, alg::GolubYe)
     T = promote_type(typeof(xax), typeof(xbx))
     invβ₀ = one(T) / β₀
     v = scale(x₀, invβ₀)
-    av = scale!!(zerovector(v), ax₀, invβ₀)
-    bv = scale!!(zerovector(v), bx₀, invβ₀)
+    t_av = zerovector(v)
+    av = scale!!(t_av, ax₀, invβ₀)
+    t_av !== av && release!(t_av)
+    t_bv = zerovector(v)
+    bv = scale!!(t_bv, bx₀, invβ₀)
+    t_bv !== bv && t_bv !== av && release!(t_bv)
     _release_if_unaliased!(ax₀, (x₀, v, av, bv, bx₀))
     _release_if_unaliased!(bx₀, (x₀, v, av, bv))
     ρ = checkhermitian(xax) / checkposdef(xbx)
@@ -210,7 +214,9 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             v_unpushed = false
             for k in 1:K
                 z = view(Z, :, p[k])
-                v = unproject!!(zerovector(vold), V, z)
+                t_v = zerovector(vold)
+                v = unproject!!(t_v, V, z)
+                t_v !== v && _release_if_unaliased!(t_v, (x₀, vold, v))
                 v_released = false
                 av, bv = genapply(f, v)
                 numops += 1
@@ -291,7 +297,12 @@ function _golubye_loop!(f, x₀, V, BV, HHA, HHB, howmany::Int, howmany′::Int,
             HHA[K + 1, K] = β
             HHA[K, K + 1] = β
             βold = β
+            bv_prev = bv
             r, α, β, bv = golubyerecurrence(f, ρ, V, βold, alg.orth)
+            if bv_prev !== bv && !_basis_contains_ref(V, bv_prev) && !_vec_contains_ref(BV, bv_prev) &&
+                    !_vec_contains_ref(vectors, bv_prev) && !_vec_contains_ref(residuals, bv_prev)
+                _release_if_unaliased!(bv_prev, (x₀, vold, v, r))
+            end
             numops += 1
             K += 1
             n = hypot(α, β, βold)
