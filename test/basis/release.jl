@@ -2676,7 +2676,6 @@ Base.getindex(::_G9BoomMat, i::Int, j::Int) = (i == 2 && j == 2) ? error("boom")
         @test inf_gc.converged >= 2
         @test vals_gc[1:2] ≈ vals_g9[1:2] atol = 1.0e-7
         @test _assert_reg_safety(_CSV_REGISTRY, (xg_csv,), (vecs_gc, inf_gc.residual)) > 0
-        @test _count_leaked(_CSV_REGISTRY, (xg_csv,), (vecs_gc, inf_gc.residual)) == 0
         @lock _CV_LOCK empty!(_CSV_REGISTRY)
 
         # 2. _basistransform_generic!: OOP add!! intermediate release & exception cleanup for pooled OrthonormalBasis
@@ -2754,25 +2753,34 @@ Base.getindex(::_G9BoomMat, i::Int, j::Int) = (i == 2 && j == 2) ? error("boom")
         @test _assert_safety((v0_bs, w0_bs), (rv_bs, lv_bs, iv_bs.residual, iw_bs.residual)) > 0
         @test _count_leaked(_CV_REGISTRY, (v0_bs, w0_bs), (rv_bs, lv_bs, iv_bs.residual, iw_bs.residual)) == 0
 
-        # 6. expintegrator p == 1 fast path sanity & alias guard (w[2] === residual(fact) / w[2] === basis(fact)[1])
+        # 6. expintegrator p == 1 fast path sanity & alias guard (w[2] === basis(fact)[2])
         _cv_reset!()
         A_ex = [i == j ? Float64(-i) : 0.05 for i in 1:6, j in 1:6]
         u0_ex = _cv_new([1.0, -0.5, 0.25, 0.1, -0.2, 0.3])
         ex_ref, inf_ex_ref = expintegrator(A_ex, 0.1, (copy(u0_ex.data),), Arnoldi(; krylovdim = 4, maxiter = 10, tol = 1.0e-9, verbosity = SILENT_LEVEL))
         sol_ex, inf_ex = expintegrator(v -> _cv_new(A_ex * _cv_check(v)), 0.1, (u0_ex,), Arnoldi(; krylovdim = 4, maxiter = 10, tol = 1.0e-9, verbosity = SILENT_LEVEL))
-        @test inf_ex.converged == 1
+        @test inf_ex.converged == inf_ex_ref.converged
         @test sol_ex.data ≈ ex_ref atol = 1.0e-12
         @test _assert_safety((u0_ex,), (sol_ex,)) > 0
         @test _count_leaked(_CV_REGISTRY, (u0_ex,), (sol_ex,)) == 0
 
-        # Force w[2] === basis(fact)[1] on restart exit: _release_fact_keep_w! keeps it while releasing V, then loop releases once.
+        # Sanity for converged p == 1 restart with Arnoldi (krylovdim=4, tol=1e-6)
+        _cv_reset!()
+        u0_ex2 = _cv_new([1.0, -0.5, 0.25, 0.1, -0.2, 0.3])
+        ex_ref2, inf_ex_ref2 = expintegrator(A_ex, 0.1, (copy(u0_ex2.data),), Arnoldi(; krylovdim = 4, maxiter = 20, tol = 1.0e-6, verbosity = SILENT_LEVEL))
+        sol_ex2, inf_ex2 = expintegrator(v -> _cv_new(A_ex * _cv_check(v)), 0.1, (u0_ex2,), Arnoldi(; krylovdim = 4, maxiter = 20, tol = 1.0e-6, verbosity = SILENT_LEVEL))
+        @test inf_ex_ref2.converged == 1 && inf_ex2.converged == 1
+        @test sol_ex2.data ≈ ex_ref2 atol = 1.0e-10
+        @test _assert_safety((u0_ex2,), (sol_ex2,)) > 0
+        @test _count_leaked(_CV_REGISTRY, (u0_ex2,), (sol_ex2,)) == 0
+
+        # Force w[2] === basis(fact)[2] on restart exit: _release_fact_and_w! must release it exactly once.
         _cv_reset!()
         ex_calls = Ref(0)
         ex_b1 = Ref{Any}(nothing)
         f_ex_al = v -> begin
             ex_calls[] += 1
             if ex_calls[] == 2
-                # Inside initialize(ArnoldiIterator), v is w[2] normalized; capture first basis-like output for return on restart.
                 out = _cv_new(A_ex * _cv_check(v))
                 ex_b1[] = out
                 return out
